@@ -116,16 +116,61 @@ jobs:
             "GCS_REQUIRE_REPLICA",
         ]
         trim_keys = {"APP_ENV", "GCS_BUCKET_NAME", "GCS_REPLICA_BUCKET_NAME", "GCS_REQUIRE_REPLICA"}
+
+        # Preserve any existing non-secret Cloud Run env vars (e.g. WEB_APP_URL) because
+        # `gcloud run deploy --env-vars-file` replaces all plain service env vars.
+        import subprocess
         env_vars = {}
+        secret_ref_names = set()
+        try:
+            proc = subprocess.run(
+                [
+                    "gcloud", "run", "services", "describe", "raahi-api",
+                    "--region", "asia-south2",
+                    "--format=json(spec.template.spec.containers[0].env)",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                svc = json.loads(proc.stdout)
+                existing_env = (
+                    svc.get("spec", {})
+                    .get("template", {})
+                    .get("spec", {})
+                    .get("containers", [{}])[0]
+                    .get("env", [])
+                )
+                for item in existing_env:
+                    name = item.get("name")
+                    value = item.get("value")
+                    if name and item.get("valueFrom"):
+                        secret_ref_names.add(name)
+                    elif name and value is not None and value != "":
+                        env_vars[name] = value
+        except Exception as exc:
+            print(f"::warning::Could not read existing Cloud Run env vars ({exc}); deploying fresh env_keys only.", file=sys.stderr)
+
         for k in env_keys:
             val = os.environ.get(k, "")
             if k in trim_keys:
                 val = val.strip()
-            # Never pass unset/empty GitHub Secrets as "" (gcloud --env-vars-file replaces service env vars).
             if val.strip() != "":
                 env_vars[k] = val
-        with open("env.json", "w") as f:
+
+        missing_critical = [
+            k for k in ("APP_ENV", "GCS_BUCKET_NAME", "MONGO_URI", "JWT_SECRET", "ADMIN_SECRET_KEY")
+            if k not in secret_ref_names and not str(env_vars.get(k, "")).strip()
+        ]
+        if missing_critical:
+            print(f"::error::Missing required production Cloud Run env vars: {missing_critical}", file=sys.stderr)
+            sys.exit(1)
+
+        fd = os.open("env.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             json.dump(env_vars, f)
+        print("Prepared Cloud Run env keys:", ", ".join(sorted(env_vars.keys())))
         '
 
         trap 'rm -f env.json' EXIT
