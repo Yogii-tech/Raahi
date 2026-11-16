@@ -8,8 +8,10 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"raahi-backend/config"
@@ -138,7 +140,11 @@ func CreateRide(c *gin.Context) {
 	defer findLastCancel()
 
 	var lastRide models.Ride
-	err := rideCollection.FindOne(findLastCtx, bson.M{"driverId": userId}, options.FindOne().SetSort(bson.D{{Key: "createdAt", Value: -1}})).Decode(&lastRide)
+	err := rideCollection.FindOne(
+		findLastCtx,
+		bson.M{"driverId": userId},
+		options.FindOne().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetProjection(bson.M{"createdAt": 1}),
+	).Decode(&lastRide)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to verify ride creation cooldown"})
 		return
@@ -172,7 +178,11 @@ func CreateRide(c *gin.Context) {
 		Role               string `bson:"role"`
 		VerificationStatus string `bson:"verification_status"`
 	}
-	err = config.Database.Collection("users").FindOne(findCtx, bson.M{"_id": userId}).Decode(&driver)
+	err = config.Database.Collection("users").FindOne(
+		findCtx,
+		bson.M{"_id": userId},
+		options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1, "role": 1, "verification_status": 1}),
+	).Decode(&driver)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Driver account not found"})
@@ -214,56 +224,52 @@ func CreateRide(c *gin.Context) {
 		}
 	}
 
-	// --- AUTO-DISCOVER INTERMEDIATE STOPS FROM MAPS (NON-BLOCKING TIMEOUT) ---
+	// --- AUTO-DISCOVER INTERMEDIATE STOPS FROM MAPS (BOUNDED <=4s TOTAL BUDGET) ---
 	var discoveredStops []models.StopInfo
 	var routeCoords [][]float64
 	var totalDistM float64
 
-	// Quick non-blocking attempt (max 1.5s) to avoid hanging ride creation if external map APIs are slow
-	type geoRes struct {
-		lat, lon float64
-		err      error
-	}
-	pChan := make(chan geoRes, 1)
-	dChan := make(chan geoRes, 1)
+	mapCtx, mapCancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
+	defer mapCancel()
 
+	var (
+		pLat, pLon, dLat, dLon float64
+		pErr, dErr             error
+		geoWG                  sync.WaitGroup
+	)
+	geoWG.Add(2)
 	go func() {
-		lat, lon, err := utils.Geocode(body.Pickup)
-		pChan <- geoRes{lat, lon, err}
+		defer geoWG.Done()
+		pLat, pLon, pErr = utils.GeocodeContext(mapCtx, body.Pickup)
 	}()
 	go func() {
-		lat, lon, err := utils.Geocode(body.Dropoff)
-		dChan <- geoRes{lat, lon, err}
+		defer geoWG.Done()
+		dLat, dLon, dErr = utils.GeocodeContext(mapCtx, body.Dropoff)
 	}()
+	geoWG.Wait()
 
-	select {
-	case pRes := <-pChan:
-		select {
-		case dRes := <-dChan:
-			if pRes.err == nil && dRes.err == nil {
-				stops, coords, dist, discErr := utils.DiscoverIntermediateStops(pRes.lat, pRes.lon, dRes.lat, dRes.lon, 3.0)
-				if discErr == nil && len(stops) > 0 {
-					discoveredStops = stops
-					routeCoords = make([][]float64, len(coords))
-					for i, c := range coords {
-						routeCoords[i] = []float64{c[0], c[1]}
-					}
-					totalDistM = dist
-					for _, s := range stops {
-						sClean := strings.ToLower(strings.TrimSpace(s.Name))
-						if sClean != "" && !seenStops[sClean] {
-							seenStops[sClean] = true
-							// Insert before dropoff
-							route = append(route, s.Name)
-						}
-					}
+	if pErr == nil && dErr == nil && mapCtx.Err() == nil {
+		stops, coords, dist, discErr := utils.DiscoverIntermediateStopsContext(mapCtx, pLat, pLon, dLat, dLon, 3.0)
+		if discErr == nil && len(stops) > 0 {
+			discoveredStops = stops
+			routeCoords = make([][]float64, len(coords))
+			for i, coord := range coords {
+				routeCoords[i] = []float64{coord[0], coord[1]}
+			}
+			totalDistM = dist
+			for _, s := range stops {
+				sClean := strings.ToLower(strings.TrimSpace(s.Name))
+				if sClean != "" && !seenStops[sClean] {
+					seenStops[sClean] = true
+					// Insert before dropoff
+					route = append(route, s.Name)
 				}
 			}
-		case <-time.After(1500 * time.Millisecond):
-			log.Printf("[CreateRide] Map geocoding timed out softly — proceeding with text route")
+		} else if discErr != nil {
+			log.Printf("[CreateRide] Map stop discovery skipped (%v) — proceeding with text route", discErr)
 		}
-	case <-time.After(1500 * time.Millisecond):
-		log.Printf("[CreateRide] Map geocoding timed out softly — proceeding with text route")
+	} else if pErr != nil || dErr != nil {
+		log.Printf("[CreateRide] Map geocoding skipped (pErr=%v, dErr=%v) — proceeding with text route", pErr, dErr)
 	}
 
 	sDropClean := strings.ToLower(strings.TrimSpace(body.Dropoff))
@@ -376,36 +382,36 @@ func RoutePreview(c *gin.Context) {
 		return
 	}
 
-	// Geocode pickup and dropoff in parallel to halve the latency
-	type geoResult struct {
-		lat, lon float64
-		err      error
-	}
-	pCh := make(chan geoResult, 1)
-	dCh := make(chan geoResult, 1)
+	previewCtx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
 
+	// Geocode pickup and dropoff in parallel within bounded cancellable context
+	var (
+		pLat, pLon, dLat, dLon float64
+		pErr, dErr             error
+		wg                     sync.WaitGroup
+	)
+	wg.Add(2)
 	go func() {
-		lat, lon, err := utils.Geocode(pickup)
-		pCh <- geoResult{lat, lon, err}
+		defer wg.Done()
+		pLat, pLon, pErr = utils.GeocodeContext(previewCtx, pickup)
 	}()
 	go func() {
-		lat, lon, err := utils.Geocode(dropoff)
-		dCh <- geoResult{lat, lon, err}
+		defer wg.Done()
+		dLat, dLon, dErr = utils.GeocodeContext(previewCtx, dropoff)
 	}()
+	wg.Wait()
 
-	pRes := <-pCh
-	dRes := <-dCh
-
-	if pRes.err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Could not geocode pickup: " + pRes.err.Error()})
+	if pErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Could not geocode pickup: " + pErr.Error()})
 		return
 	}
-	if dRes.err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Could not geocode dropoff: " + dRes.err.Error()})
+	if dErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Could not geocode dropoff: " + dErr.Error()})
 		return
 	}
 
-	stops, _, totalDistM, err := utils.DiscoverIntermediateStops(pRes.lat, pRes.lon, dRes.lat, dRes.lon, 3.0)
+	stops, _, totalDistM, err := utils.DiscoverIntermediateStopsContext(previewCtx, pLat, pLon, dLat, dLon, 3.0)
 	if err != nil {
 		// Don't fail hard — return empty stops so the UI can still post the ride
 		log.Printf("RoutePreview discovery warning: %v", err)
@@ -547,8 +553,20 @@ func computeTakenSeatsFromBookings(ride models.Ride, bookings []models.Booking, 
 // batchBookingsForRides loads all pending/accepted bookings for the given ride IDs
 // in a single MongoDB query and groups them by rideId.
 func batchBookingsForRides(ctx context.Context, rideIDs []primitive.ObjectID) (map[primitive.ObjectID][]models.Booking, error) {
+	return batchBookingsForRidesFromCol(ctx, bookingCollection, rideIDs)
+}
+
+func batchBookingsForRidesRead(ctx context.Context, rideIDs []primitive.ObjectID) (map[primitive.ObjectID][]models.Booking, error) {
+	col := secondaryReadCollection("bookings")
+	if col == nil {
+		col = bookingCollection
+	}
+	return batchBookingsForRidesFromCol(ctx, col, rideIDs)
+}
+
+func batchBookingsForRidesFromCol(ctx context.Context, col *mongo.Collection, rideIDs []primitive.ObjectID) (map[primitive.ObjectID][]models.Booking, error) {
 	grouped := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
-	if len(rideIDs) == 0 {
+	if col == nil || len(rideIDs) == 0 {
 		return grouped, nil
 	}
 
@@ -564,10 +582,21 @@ func batchBookingsForRides(ctx context.Context, rideIDs []primitive.ObjectID) (m
 		return grouped, nil
 	}
 
-	cursor, err := bookingCollection.Find(ctx, bson.M{
-		"rideId": bson.M{"$in": uniqueIDs},
-		"status": bson.M{"$in": []string{"pending", "accepted"}},
-	})
+	cursor, err := col.Find(
+		ctx,
+		bson.M{
+			"rideId": bson.M{"$in": uniqueIDs},
+			"status": bson.M{"$in": []string{"pending", "accepted"}},
+		},
+		options.Find().SetProjection(bson.M{
+			"rideId":     1,
+			"type":       1,
+			"pickup":     1,
+			"dropoff":    1,
+			"seatLayout": 1,
+			"status":     1,
+		}),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -793,25 +822,46 @@ func effectiveRidePrice(r RideResponse) float64 {
 }
 
 func sortRideResponses(results []RideResponse) {
-	for i := 0; i < len(results)-1; i++ {
-		for j := 0; j < len(results)-i-1; j++ {
-			pJ := matchPriority(results[j])
-			pNext := matchPriority(results[j+1])
-			priceJ := effectiveRidePrice(results[j])
-			priceNext := effectiveRidePrice(results[j+1])
-			shouldSwap := false
-			if pJ != pNext {
-				shouldSwap = pJ > pNext
-			} else if priceJ != priceNext {
-				shouldSwap = priceJ < priceNext
-			} else {
-				shouldSwap = len(results[j].TakenSeats) < len(results[j+1].TakenSeats)
-			}
-			if shouldSwap {
-				results[j], results[j+1] = results[j+1], results[j]
-			}
+	sort.SliceStable(results, func(i, j int) bool {
+		pI := matchPriority(results[i])
+		pJ := matchPriority(results[j])
+		if pI != pJ {
+			return pI < pJ
 		}
+		priceI := effectiveRidePrice(results[i])
+		priceJ := effectiveRidePrice(results[j])
+		if priceI != priceJ {
+			return priceI > priceJ
+		}
+		return len(results[i].TakenSeats) > len(results[j].TakenSeats)
+	})
+}
+
+func buildAvailableRidesSearchPipeline(matchStage bson.M, maxCandidates int64) mongo.Pipeline {
+	return mongo.Pipeline{
+		{{Key: "$match", Value: matchStage}},
+		{{Key: "$sort", Value: bson.D{{Key: "createdAt", Value: -1}}}},
+		{{Key: "$limit", Value: maxCandidates}},
+		{{Key: "$project", Value: rideListExclusionProjection}},
 	}
+}
+
+func paginateRideResponses(results []RideResponse, limit, offset int64) []RideResponse {
+	if len(results) == 0 {
+		return []RideResponse{}
+	}
+	start := int(offset)
+	if start >= len(results) {
+		return []RideResponse{}
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := len(results)
+	if limit > 0 && start+int(limit) < end {
+		end = start + int(limit)
+	}
+	return results[start:end]
 }
 
 func GetAvailableRides(c *gin.Context) {
@@ -821,6 +871,7 @@ func GetAvailableRides(c *gin.Context) {
 	pickup := strings.TrimSpace(c.Query("pickup"))
 	dropoff := strings.TrimSpace(c.Query("dropoff"))
 	date := strings.TrimSpace(c.Query("date"))
+	limit, offset := parseQueryPagination(c, 100, 100, 1000)
 
 	// Validate user-controlled inputs before using them in DB query construction
 	const maxLocationLen = 100
@@ -872,11 +923,14 @@ func GetAvailableRides(c *gin.Context) {
 		matchStage["$or"] = routeConditions
 	}
 
-	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: matchStage}},
-	}
+	const maxSearchCandidates = int64(400)
+	pipeline := buildAvailableRidesSearchPipeline(matchStage, maxSearchCandidates)
 
-	cursor, err := rideCollection.Aggregate(dbCtx, pipeline)
+	ridesReadCol := requireReadCollection(c, "rides", rideCollection)
+	if ridesReadCol == nil {
+		return
+	}
+	cursor, err := ridesReadCol.Aggregate(dbCtx, pipeline)
 	if err != nil {
 		log.Printf("❌ AGGREGATION ERROR: %v", err)
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Search failed"})
@@ -913,7 +967,7 @@ func GetAvailableRides(c *gin.Context) {
 		candidateRideIDs = append(candidateRideIDs, ride.ID)
 	}
 
-	bookingsByRide, err := batchBookingsForRides(dbCtx, candidateRideIDs)
+	bookingsByRide, err := batchBookingsForRidesRead(dbCtx, candidateRideIDs)
 	if err != nil {
 		log.Printf("❌ BATCH BOOKINGS ERROR: %v", err)
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to check seat availability"})
@@ -953,10 +1007,7 @@ func GetAvailableRides(c *gin.Context) {
 		sortRideResponses(results)
 	}
 
-	if results == nil {
-		results = []RideResponse{}
-	}
-	c.JSON(http.StatusOK, results)
+	c.JSON(http.StatusOK, paginateRideResponses(results, limit, offset))
 }
 
 func GetRideDetails(c *gin.Context) {
@@ -1178,7 +1229,11 @@ func BookRide(c *gin.Context) {
 	checkCtx, checkCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer checkCancel()
 	var rideForCheck models.Ride
-	if err := rideCollection.FindOne(checkCtx, bson.M{"_id": rideId}).Decode(&rideForCheck); err != nil {
+	if err := rideCollection.FindOne(
+		checkCtx,
+		bson.M{"_id": rideId},
+		options.FindOne().SetProjection(rideListExclusionProjection),
+	).Decode(&rideForCheck); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
 			return
@@ -1252,7 +1307,7 @@ func BookRide(c *gin.Context) {
 			txCtx,
 			bson.M{"_id": rideId, "status": string(models.RideStatusAvailable)},
 			bson.M{"$set": bson.M{"updatedAt": now}},
-			options.FindOneAndUpdate().SetReturnDocument(options.After),
+			options.FindOneAndUpdate().SetReturnDocument(options.After).SetProjection(rideListExclusionProjection),
 		).Decode(&lockedRide)
 		if lockErr != nil {
 			if errors.Is(lockErr, mongo.ErrNoDocuments) {
@@ -1351,9 +1406,11 @@ func BookRide(c *gin.Context) {
 		msg = "Parcel pickup request sent to driver"
 	}
 
-	// Notify the driver and admins via DB + FCM push (fire-and-forget)
-	go func() {
-		fcmCtx, fcmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Notify the driver and admins via DB + FCM push via bounded background pool
+	capturedRideForCheck := rideForCheck
+	capturedBooking := booking
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		fcmCtx, fcmCancel := context.WithTimeout(bgCtx, 5*time.Second)
 		defer fcmCancel()
 
 		var passenger struct {
@@ -1361,7 +1418,11 @@ func BookRide(c *gin.Context) {
 			PhoneNumber string `bson:"phone_number"`
 		}
 		if usersCollection != nil {
-			_ = usersCollection.FindOne(fcmCtx, bson.M{"_id": passengerId}).Decode(&passenger)
+			_ = usersCollection.FindOne(
+				fcmCtx,
+				bson.M{"_id": passengerId},
+				options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1}),
+			).Decode(&passenger)
 		}
 
 		actorLabel := strings.TrimSpace(passenger.Name)
@@ -1372,14 +1433,18 @@ func BookRide(c *gin.Context) {
 			actorLabel = "A user"
 		}
 
-		var ride models.Ride
-		if err := rideCollection.FindOne(fcmCtx, bson.M{"_id": rideId}).Decode(&ride); err == nil {
+		ride := capturedRideForCheck
+		if !ride.DriverID.IsZero() && usersCollection != nil {
 			var driver struct {
 				FCMToken  string   `bson:"fcm_token"`
 				FCMTokens []string `bson:"fcm_tokens"`
 				Name      string   `bson:"name"`
 			}
-			err2 := usersCollection.FindOne(fcmCtx, bson.M{"_id": ride.DriverID}).Decode(&driver)
+			err2 := usersCollection.FindOne(
+				fcmCtx,
+				bson.M{"_id": ride.DriverID},
+				options.FindOne().SetProjection(bson.M{"fcm_token": 1, "fcm_tokens": 1, "name": 1}),
+			).Decode(&driver)
 			driverTokens := utils.CollectTokens(driver.FCMToken, driver.FCMTokens)
 			if err2 != nil {
 				log.Printf("[FCM] Driver lookup error for ride %s (DriverID %s): %v", rideId.Hex(), ride.DriverID.Hex(), err2)
@@ -1387,43 +1452,38 @@ func BookRide(c *gin.Context) {
 				log.Printf("[FCM] Driver %s has no FCM tokens stored in DB", ride.DriverID.Hex())
 			} else {
 				title := "🚗 New Booking Request"
-				numSeats := booking.SeatsRequested
-				if numSeats <= 0 && len(booking.SeatLayout) > 0 {
-					numSeats = len(booking.SeatLayout)
+				numSeats := capturedBooking.SeatsRequested
+				if numSeats <= 0 && len(capturedBooking.SeatLayout) > 0 {
+					numSeats = len(capturedBooking.SeatLayout)
 				}
 				if numSeats <= 0 {
 					numSeats = 1
 				}
 				var body string
 				if numSeats > 1 {
-					body = fmt.Sprintf("A passenger requested %d seats on your ride from %s to %s", numSeats, booking.Pickup, booking.Dropoff)
+					body = fmt.Sprintf("A passenger requested %d seats on your ride from %s to %s", numSeats, capturedBooking.Pickup, capturedBooking.Dropoff)
 				} else {
-					body = fmt.Sprintf("A passenger requested 1 seat on your ride from %s to %s", booking.Pickup, booking.Dropoff)
+					body = fmt.Sprintf("A passenger requested 1 seat on your ride from %s to %s", capturedBooking.Pickup, capturedBooking.Dropoff)
 				}
 				if bookingType == "parcel" {
 					title = "📦 New Parcel Request"
 					body = "A new parcel pickup request has been received."
 				}
 				log.Printf("[FCM] Sending booking request push to driver %s...", ride.DriverID.Hex())
-				// Pass rich data so the SW notification shows full ride details and
-				// tapping it deep-links straight into the requests overlay.
 				CreateNotification(ride.DriverID, title, body, "booking_request", newBookingID.Hex(), map[string]string{
 					"bookingId": newBookingID.Hex(),
 					"rideId":    rideId.Hex(),
-					"pickup":    booking.Pickup,
-					"dropoff":   booking.Dropoff,
+					"pickup":    capturedBooking.Pickup,
+					"dropoff":   capturedBooking.Dropoff,
 					"url":       "/?openRequests=true",
 				})
 			}
-		} else {
-			log.Printf("[FCM] Ride lookup error for ride %s: %v", rideId.Hex(), err)
-			ride = rideForCheck
 		}
 
 		if bookingType == "parcel" {
 			NotifyAdminsAsync(AdminNotificationInput{
 				Title:      "New Parcel Booking",
-				Message:    fmt.Sprintf("%s booked a %s parcel (%s → %s) for %s.", actorLabel, cleanSize, booking.Pickup, booking.Dropoff, cleanRecipient),
+				Message:    fmt.Sprintf("%s booked a %s parcel (%s → %s) for %s.", actorLabel, cleanSize, capturedBooking.Pickup, capturedBooking.Dropoff, cleanRecipient),
 				Type:       models.NotifTypeParcelCreated,
 				Category:   models.NotifCategoryParcels,
 				TargetView: models.AdminViewParcels,
@@ -1436,8 +1496,8 @@ func BookRide(c *gin.Context) {
 					"userId":        passengerId.Hex(),
 					"actorName":     passenger.Name,
 					"actorPhone":    passenger.PhoneNumber,
-					"pickup":        booking.Pickup,
-					"dropoff":       booking.Dropoff,
+					"pickup":        capturedBooking.Pickup,
+					"dropoff":       capturedBooking.Dropoff,
 					"status":        string(models.BookingStatusPending),
 					"bookingType":   "parcel",
 					"parcelSize":    cleanSize,
@@ -1448,7 +1508,7 @@ func BookRide(c *gin.Context) {
 		} else {
 			NotifyAdminsAsync(AdminNotificationInput{
 				Title:      "New Seat Booking",
-				Message:    fmt.Sprintf("%s requested %d seat(s): %s → %s.", actorLabel, seatsCount, booking.Pickup, booking.Dropoff),
+				Message:    fmt.Sprintf("%s requested %d seat(s): %s → %s.", actorLabel, seatsCount, capturedBooking.Pickup, capturedBooking.Dropoff),
 				Type:       models.NotifTypeBookingCreated,
 				Category:   models.NotifCategoryBookings,
 				TargetView: models.AdminViewBookings,
@@ -1461,26 +1521,32 @@ func BookRide(c *gin.Context) {
 					"userId":         passengerId.Hex(),
 					"actorName":      passenger.Name,
 					"actorPhone":     passenger.PhoneNumber,
-					"pickup":         booking.Pickup,
-					"dropoff":        booking.Dropoff,
+					"pickup":         capturedBooking.Pickup,
+					"dropoff":        capturedBooking.Dropoff,
 					"status":         string(models.BookingStatusPending),
 					"bookingType":    "seat",
 					"seatsRequested": fmt.Sprintf("%d", seatsCount),
 				},
 			})
 		}
-	}()
+	})
 
 	c.JSON(http.StatusCreated, gin.H{"message": msg, "bookingId": newBookingID})
 }
 
 func GetDriverRequests(c *gin.Context) {
 	driverId := c.MustGet("userId").(primitive.ObjectID)
+	limit, offset := parseQueryPagination(c, 100, 200, 5000)
+
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	// Sub-query to get all rides created by this driver
-	cursor, err := rideCollection.Find(dbCtx, bson.M{"driverId": driverId})
+	// Fetch driver's recent rides (bounded & excluding heavy RouteCoords polyline)
+	rideOpts := options.Find().
+		SetProjection(rideListExclusionProjection).
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetLimit(200)
+	cursor, err := rideCollection.Find(dbCtx, bson.M{"driverId": driverId}, rideOpts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch driver rides"})
 		return
@@ -1493,8 +1559,8 @@ func GetDriverRequests(c *gin.Context) {
 	}
 
 	// Build rideId → ride map for enrichment
-	rideMap := make(map[primitive.ObjectID]models.Ride)
-	var rideIds []primitive.ObjectID
+	rideMap := make(map[primitive.ObjectID]models.Ride, len(rides))
+	rideIds := make([]primitive.ObjectID, 0, len(rides))
 	for _, ride := range rides {
 		rideIds = append(rideIds, ride.ID)
 		rideMap[ride.ID] = ride
@@ -1505,8 +1571,11 @@ func GetDriverRequests(c *gin.Context) {
 		return
 	}
 
-	// Filter bookings for those rideIds (newest first)
-	opts := options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}})
+	// Filter bookings for those rideIds (newest first, bounded pagination)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit)
 	bCursor, err := bookingCollection.Find(dbCtx, bson.M{"rideId": bson.M{"$in": rideIds}}, opts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch requests"})
@@ -1576,19 +1645,30 @@ func GetDriverRequests(c *gin.Context) {
 
 func GetPassengerBookings(c *gin.Context) {
 	passengerId := c.MustGet("userId").(primitive.ObjectID)
+	limit, offset := parseQueryPagination(c, 100, 200, 5000)
+
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
 	pipeline := []bson.M{
 		{"$match": bson.M{"passengerId": passengerId}},
 		{"$sort": bson.M{"createdAt": -1}},
-		{"$lookup": bson.M{
-			"from":         "rides",
-			"localField":   "rideId",
-			"foreignField": "_id",
-			"as":           "rideDetails",
-		}},
 	}
+	if offset > 0 {
+		pipeline = append(pipeline, bson.M{"$skip": offset})
+	}
+	pipeline = append(pipeline,
+		bson.M{"$limit": limit},
+		bson.M{"$lookup": bson.M{
+			"from": "rides",
+			"let":  bson.M{"rid": "$rideId"},
+			"pipeline": []bson.M{
+				{"$match": bson.M{"$expr": bson.M{"$eq": []string{"$_id", "$$rid"}}}},
+				{"$project": rideListExclusionProjection},
+			},
+			"as": "rideDetails",
+		}},
+	)
 
 	cursor, err := bookingCollection.Aggregate(dbCtx, pipeline)
 	if err != nil {
@@ -1613,14 +1693,16 @@ func GetPassengerBookings(c *gin.Context) {
 		DriverPhone string      `json:"driverPhone"`
 	}
 
-	// PERF: Batch load bookings and driver phones for all rides in ONE query each instead of N+1.
-	rideIDs := make([]primitive.ObjectID, 0, len(results))
+	// PERF: Only query live seat availability for active (available/ongoing) rides.
+	activeRideIDs := make([]primitive.ObjectID, 0, len(results))
 	driverIDs := make([]primitive.ObjectID, 0, len(results))
 	seenDrivers := make(map[primitive.ObjectID]bool, len(results))
 	for _, res := range results {
 		if len(res.RideDetails) > 0 {
 			r := res.RideDetails[0]
-			rideIDs = append(rideIDs, r.ID)
+			if r.Status == string(models.RideStatusAvailable) || r.Status == string(models.RideStatusOngoing) {
+				activeRideIDs = append(activeRideIDs, r.ID)
+			}
 			if !r.DriverID.IsZero() && !seenDrivers[r.DriverID] {
 				seenDrivers[r.DriverID] = true
 				driverIDs = append(driverIDs, r.DriverID)
@@ -1628,7 +1710,7 @@ func GetPassengerBookings(c *gin.Context) {
 		}
 	}
 
-	bookingsByRide, bErr := batchBookingsForRides(dbCtx, rideIDs)
+	bookingsByRide, bErr := batchBookingsForRides(dbCtx, activeRideIDs)
 	if bErr != nil {
 		c.JSON(config.DBErrorHTTPStatus(bErr), gin.H{"error": "Failed to fetch ride seat availability"})
 		return
@@ -1811,7 +1893,11 @@ func UpdateBookingStatus(c *gin.Context) {
 
 		// Authorization check IDOR & ride status check
 		ride = models.Ride{}
-		if err := rideCollection.FindOne(txCtx, bson.M{"_id": booking.RideID}).Decode(&ride); err != nil {
+		if err := rideCollection.FindOne(
+			txCtx,
+			bson.M{"_id": booking.RideID},
+			options.FindOne().SetProjection(rideListExclusionProjection),
+		).Decode(&ride); err != nil {
 			if errors.Is(err, mongo.ErrNoDocuments) {
 				return newTxErr(http.StatusForbidden, "Not authorized")
 			}
@@ -1838,12 +1924,17 @@ func UpdateBookingStatus(c *gin.Context) {
 			return newTxErr(http.StatusConflict, "Ride is no longer available")
 		}
 
+		var acceptedBookings []models.Booking
 		if body.Status == string(models.BookingStatusAccepted) {
 			// Fail closed on driver lookup error or unverified status
 			var driver struct {
 				VerificationStatus string `bson:"verification_status"`
 			}
-			if err := config.Database.Collection("users").FindOne(txCtx, bson.M{"_id": driverId}).Decode(&driver); err != nil {
+			if err := config.Database.Collection("users").FindOne(
+				txCtx,
+				bson.M{"_id": driverId},
+				options.FindOne().SetProjection(bson.M{"verification_status": 1}),
+			).Decode(&driver); err != nil {
 				if errors.Is(err, mongo.ErrNoDocuments) {
 					return newTxErr(http.StatusForbidden, "Only verified drivers can accept rides")
 				}
@@ -1863,7 +1954,6 @@ func UpdateBookingStatus(c *gin.Context) {
 				if accErr != nil {
 					return accErr
 				}
-				var acceptedBookings []models.Booking
 				decErr := acceptedCursor.All(txCtx, &acceptedBookings)
 				curErr := acceptedCursor.Err()
 				acceptedCursor.Close(txCtx)
@@ -1915,92 +2005,113 @@ func UpdateBookingStatus(c *gin.Context) {
 		}
 
 		if body.Status == string(models.BookingStatusAccepted) {
-			compensateStandalone := func() error {
-				if config.InTransaction(txCtx) {
+			if config.InTransaction(txCtx) {
+				// Inside a multi-document ACID transaction, ride write-lock + snapshot isolation
+				// already verified ride status and acceptedBookings above — avoid duplicate FindOne/Find.
+				if booking.Type == "seat" {
+					acceptedWithNew := append(acceptedBookings, booking)
+					distinctSeats := countDistinctAcceptedSeats(acceptedWithNew)
+					seatUpdRes, seatUpdErr := rideCollection.UpdateOne(
+						txCtx,
+						bson.M{"_id": booking.RideID, "status": string(models.RideStatusAvailable)},
+						bson.M{"$set": bson.M{"seatsBooked": distinctSeats}},
+					)
+					if seatUpdErr != nil {
+						return seatUpdErr
+					}
+					if seatUpdRes.MatchedCount == 0 {
+						return newTxErr(http.StatusConflict, "Ride is no longer available")
+					}
+				}
+			} else {
+				compensateStandalone := func() error {
+					rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer rbCancel()
+					rbUpdate := bson.M{"$set": bson.M{"status": string(models.BookingStatusPending)}}
+					if generatedBID != "" {
+						rbUpdate["$unset"] = bson.M{"bookingId": ""}
+					}
+					if _, rbErr := bookingCollection.UpdateOne(
+						rbCtx,
+						bson.M{"_id": bookingId, "status": string(models.BookingStatusAccepted)},
+						rbUpdate,
+					); rbErr != nil {
+						log.Printf("[CRITICAL ROLLBACK FAILURE] UpdateBookingStatus failed to revert booking %s: %v", bookingId.Hex(), rbErr)
+						return fmt.Errorf("booking rollback failed: %w", rbErr)
+					}
 					return nil
 				}
-				rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer rbCancel()
-				rbUpdate := bson.M{"$set": bson.M{"status": string(models.BookingStatusPending)}}
-				if generatedBID != "" {
-					rbUpdate["$unset"] = bson.M{"bookingId": ""}
-				}
-				if _, rbErr := bookingCollection.UpdateOne(
-					rbCtx,
-					bson.M{"_id": bookingId, "status": string(models.BookingStatusAccepted)},
-					rbUpdate,
-				); rbErr != nil {
-					log.Printf("[CRITICAL ROLLBACK FAILURE] UpdateBookingStatus failed to revert booking %s: %v", bookingId.Hex(), rbErr)
-					return fmt.Errorf("booking rollback failed: %w", rbErr)
-				}
-				return nil
-			}
 
-			// Re-verify ride status inside tx/standalone fallback
-			var latestRide models.Ride
-			if err := rideCollection.FindOne(txCtx, bson.M{"_id": booking.RideID}).Decode(&latestRide); err != nil || latestRide.Status != string(models.RideStatusAvailable) {
-				if rbErr := compensateStandalone(); rbErr != nil {
-					return rbErr
-				}
-				if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
-					return err
-				}
-				return newTxErr(http.StatusConflict, "Ride is no longer available")
-			}
-
-			if booking.Type == "seat" {
-				acceptedCursor, accErr := bookingCollection.Find(txCtx, bson.M{
-					"rideId": booking.RideID,
-					"type":   "seat",
-					"status": string(models.BookingStatusAccepted),
-				})
-				if accErr != nil {
-					if rbErr := compensateStandalone(); rbErr != nil {
-						return rbErr
-					}
-					return accErr
-				}
-				var acceptedBookings []models.Booking
-				decErr := acceptedCursor.All(txCtx, &acceptedBookings)
-				curErr := acceptedCursor.Err()
-				acceptedCursor.Close(txCtx)
-				if decErr != nil {
-					if rbErr := compensateStandalone(); rbErr != nil {
-						return rbErr
-					}
-					return decErr
-				}
-				if curErr != nil {
-					if rbErr := compensateStandalone(); rbErr != nil {
-						return rbErr
-					}
-					return curErr
-				}
-
-				if conflict := checkAcceptBookingSeatConflict(latestRide, booking, acceptedBookings); conflict != "" {
-					if rbErr := compensateStandalone(); rbErr != nil {
-						return rbErr
-					}
-					return newTxErr(http.StatusConflict, conflict)
-				}
-
-				distinctSeats := countDistinctAcceptedSeats(acceptedBookings)
-				seatUpdRes, seatUpdErr := rideCollection.UpdateOne(
+				// Re-verify ride status in standalone fallback
+				var latestRide models.Ride
+				if err := rideCollection.FindOne(
 					txCtx,
-					bson.M{"_id": booking.RideID, "status": string(models.RideStatusAvailable)},
-					bson.M{"$set": bson.M{"seatsBooked": distinctSeats}},
-				)
-				if seatUpdErr != nil {
+					bson.M{"_id": booking.RideID},
+					options.FindOne().SetProjection(rideListExclusionProjection),
+				).Decode(&latestRide); err != nil || latestRide.Status != string(models.RideStatusAvailable) {
 					if rbErr := compensateStandalone(); rbErr != nil {
 						return rbErr
 					}
-					return seatUpdErr
-				}
-				if seatUpdRes.MatchedCount == 0 {
-					if rbErr := compensateStandalone(); rbErr != nil {
-						return rbErr
+					if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+						return err
 					}
 					return newTxErr(http.StatusConflict, "Ride is no longer available")
+				}
+
+				if booking.Type == "seat" {
+					acceptedCursor, accErr := bookingCollection.Find(txCtx, bson.M{
+						"rideId": booking.RideID,
+						"type":   "seat",
+						"status": string(models.BookingStatusAccepted),
+					})
+					if accErr != nil {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return accErr
+					}
+					var latestAccepted []models.Booking
+					decErr := acceptedCursor.All(txCtx, &latestAccepted)
+					curErr := acceptedCursor.Err()
+					acceptedCursor.Close(txCtx)
+					if decErr != nil {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return decErr
+					}
+					if curErr != nil {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return curErr
+					}
+
+					if conflict := checkAcceptBookingSeatConflict(latestRide, booking, latestAccepted); conflict != "" {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return newTxErr(http.StatusConflict, conflict)
+					}
+
+					distinctSeats := countDistinctAcceptedSeats(latestAccepted)
+					seatUpdRes, seatUpdErr := rideCollection.UpdateOne(
+						txCtx,
+						bson.M{"_id": booking.RideID, "status": string(models.RideStatusAvailable)},
+						bson.M{"$set": bson.M{"seatsBooked": distinctSeats}},
+					)
+					if seatUpdErr != nil {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return seatUpdErr
+					}
+					if seatUpdRes.MatchedCount == 0 {
+						if rbErr := compensateStandalone(); rbErr != nil {
+							return rbErr
+						}
+						return newTxErr(http.StatusConflict, "Ride is no longer available")
+					}
 				}
 			}
 		}
@@ -2020,42 +2131,61 @@ func UpdateBookingStatus(c *gin.Context) {
 	}
 	capturedRide := ride
 
-	// Notify passenger of decision via DB notification + FCM Push (after commit)
-	go func() {
+	// Notify passenger of decision via DB notification + FCM Push (bounded pool)
+	utils.SubmitBackgroundTask(func(_ context.Context) {
 		var pushTitle, pushBody string
 		if capturedStatus == "accepted" {
 			pushTitle = "✅ Booking Accepted!"
-			if booking.SeatsRequested > 1 {
-				pushBody = fmt.Sprintf("Your booking for %d seats from %s to %s has been accepted by the driver.", booking.SeatsRequested, booking.Pickup, booking.Dropoff)
+			if capturedBooking.SeatsRequested > 1 {
+				pushBody = fmt.Sprintf("Your booking for %d seats from %s to %s has been accepted by the driver.", capturedBooking.SeatsRequested, capturedBooking.Pickup, capturedBooking.Dropoff)
 			} else {
-				pushBody = "Your ride from " + booking.Pickup + " to " + booking.Dropoff + " has been accepted by the driver."
+				pushBody = "Your ride from " + capturedBooking.Pickup + " to " + capturedBooking.Dropoff + " has been accepted by the driver."
 			}
 		} else {
 			pushTitle = "❌ Booking Declined"
-			if booking.SeatsRequested > 1 {
-				pushBody = fmt.Sprintf("Sorry, the driver declined your booking for %d seats from %s to %s.", booking.SeatsRequested, booking.Pickup, booking.Dropoff)
+			if capturedBooking.SeatsRequested > 1 {
+				pushBody = fmt.Sprintf("Sorry, the driver declined your booking for %d seats from %s to %s.", capturedBooking.SeatsRequested, capturedBooking.Pickup, capturedBooking.Dropoff)
 			} else {
-				pushBody = "Sorry, the driver declined your booking from " + booking.Pickup + " to " + booking.Dropoff + "."
+				pushBody = "Sorry, the driver declined your booking from " + capturedBooking.Pickup + " to " + capturedBooking.Dropoff + "."
 			}
 		}
-		log.Printf("[FCM] Creating booking status notification & push for passenger %s...", booking.PassengerID.Hex())
-		CreateNotification(booking.PassengerID, pushTitle, pushBody, "booking_status", bookingId.Hex(), map[string]string{
+		log.Printf("[FCM] Creating booking status notification & push for passenger %s...", capturedBooking.PassengerID.Hex())
+		CreateNotification(capturedBooking.PassengerID, pushTitle, pushBody, "booking_status", bookingId.Hex(), map[string]string{
 			"bookingId": bookingId.Hex(),
 			"url":       "/?openTrips=true",
 		})
-	}()
+	})
 
-	go func(b models.Booking, r models.Ride, status string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		ctx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
 		defer cancel()
 		var passenger models.User
-		if usersCol := getRideUsersCollection(); usersCol != nil && !b.PassengerID.IsZero() {
-			_ = usersCol.FindOne(ctx, bson.M{"_id": b.PassengerID}, options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1})).Decode(&passenger)
+		if usersCol := getRideUsersCollection(); usersCol != nil && !capturedBooking.PassengerID.IsZero() {
+			_ = usersCol.FindOne(ctx, bson.M{"_id": capturedBooking.PassengerID}, options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1})).Decode(&passenger)
 		}
-		notifyAdminForBookingLifecycle(b, r, status, "", passenger.Name, passenger.PhoneNumber)
-	}(capturedBooking, capturedRide, capturedStatus)
+		notifyAdminForBookingLifecycle(capturedBooking, capturedRide, capturedStatus, "", passenger.Name, passenger.PhoneNumber)
+	})
 
 	c.JSON(http.StatusOK, gin.H{"message": "Booking status updated", "bookingId": booking.BookingID})
+}
+
+func parseRecentRidesLimit(raw string) int {
+	const (
+		defaultLimit = 5
+		maxLimit     = 100
+	)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultLimit
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil || parsed < 0 {
+		return defaultLimit
+	}
+	if parsed == 0 || parsed > maxLimit {
+		return maxLimit
+	}
+	return parsed
 }
 
 func GetRecentRides(c *gin.Context) {
@@ -2065,26 +2195,26 @@ func GetRecentRides(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	limit := 5
-	if limitStr := c.Query("limit"); limitStr != "" {
-		if parsedLimit, err := strconv.Atoi(limitStr); err == nil && parsedLimit >= 0 {
-			limit = parsedLimit
-		}
-	}
+	limit := parseRecentRidesLimit(c.Query("limit"))
 
 	opts := options.Find().
-		SetSort(bson.D{{Key: "createdAt", Value: -1}})
-
-	if limit > 0 {
-		opts.SetLimit(int64(limit))
-	}
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetLimit(int64(limit))
 
 	// Drivers: return their own posted rides from `rides` collection
 	if role == "driver" {
-		cursor, err := rideCollection.Find(
+		driverOpts := options.Find().
+			SetProjection(rideListExclusionProjection).
+			SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+			SetLimit(int64(limit))
+		ridesReadCol := requireReadCollection(c, "rides", rideCollection)
+		if ridesReadCol == nil {
+			return
+		}
+		cursor, err := ridesReadCol.Find(
 			dbCtx,
 			bson.M{"driverId": userId},
-			opts,
+			driverOpts,
 		)
 		if err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch rides"})
@@ -2125,7 +2255,11 @@ func GetRecentRides(c *gin.Context) {
 		activeBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
 		acceptedBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
 		if len(rideIDs) > 0 {
-			bCursor, bErr := bookingCollection.Find(dbCtx, bson.M{"rideId": bson.M{"$in": rideIDs}})
+			bookingsReadCol := requireReadCollection(c, "bookings", bookingCollection)
+			if bookingsReadCol == nil {
+				return
+			}
+			bCursor, bErr := bookingsReadCol.Find(dbCtx, bson.M{"rideId": bson.M{"$in": rideIDs}})
 			if bErr != nil {
 				c.JSON(config.DBErrorHTTPStatus(bErr), gin.H{"error": "Failed to fetch bookings for rides"})
 				return
@@ -2176,14 +2310,21 @@ func GetRecentRides(c *gin.Context) {
 		{"$sort": bson.M{"createdAt": -1}},
 		{"$limit": int64(limit)},
 		{"$lookup": bson.M{
-			"from":         "rides",
-			"localField":   "rideId",
-			"foreignField": "_id",
-			"as":           "rideDetails",
+			"from": "rides",
+			"let":  bson.M{"rid": "$rideId"},
+			"pipeline": []bson.M{
+				{"$match": bson.M{"$expr": bson.M{"$eq": []string{"$_id", "$$rid"}}}},
+				{"$project": bson.M{"pickup": 1, "dropoff": 1, "date": 1, "departureTime": 1}},
+			},
+			"as": "rideDetails",
 		}},
 	}
 
-	bCursor, bErr := bookingCollection.Aggregate(dbCtx, pipeline)
+	bookingsReadCol := requireReadCollection(c, "bookings", bookingCollection)
+	if bookingsReadCol == nil {
+		return
+	}
+	bCursor, bErr := bookingsReadCol.Aggregate(dbCtx, pipeline)
 	if bErr != nil {
 		c.JSON(config.DBErrorHTTPStatus(bErr), gin.H{"error": "Failed to fetch recent rides"})
 		return
@@ -2228,7 +2369,11 @@ func GetRecentRides(c *gin.Context) {
 	}
 
 	// Fallback for passengers with no bookings: return search history from `recent_routes`
-	cursor, err := recentRoutesCollection.Find(
+	recentReadCol := requireReadCollection(c, "recent_routes", recentRoutesCollection)
+	if recentReadCol == nil {
+		return
+	}
+	cursor, err := recentReadCol.Find(
 		dbCtx,
 		bson.M{"userId": userId},
 		opts,
@@ -2387,12 +2532,17 @@ func CompleteRide(c *gin.Context) {
 		return
 	}
 
-	// Notify all accepted passengers AFTER transaction commits (DB notif + FCM push)
-	for _, passengerID := range completedPassengerIDs {
-		pid := passengerID // capture loop var
-		go CreateNotification(pid, "🏁 Ride Completed!",
-			"Your ride from "+ride.Pickup+" to "+ride.Dropoff+" is complete. Tap to rate your experience.",
-			"ride_completed", rideId.Hex(), nil)
+	// Notify all accepted passengers AFTER transaction commits (DB notif + FCM push via bounded pool)
+	if len(completedPassengerIDs) > 0 {
+		pids := append([]primitive.ObjectID(nil), completedPassengerIDs...)
+		rPickup, rDropoff, rIDHex := ride.Pickup, ride.Dropoff, rideId.Hex()
+		utils.SubmitBackgroundTask(func(_ context.Context) {
+			for _, pid := range pids {
+				_ = CreateNotification(pid, "🏁 Ride Completed!",
+					"Your ride from "+rPickup+" to "+rDropoff+" is complete. Tap to rate your experience.",
+					"ride_completed", rIDHex, nil)
+			}
+		})
 	}
 
 	// Notify admins of completed ride and transitioned bookings/parcels
@@ -2415,7 +2565,10 @@ func CompleteRide(c *gin.Context) {
 		},
 	})
 	if len(acceptedBookings) > 0 || len(pendingBookings) > 0 {
-		go func(r models.Ride, accepted, pending []models.Booking) {
+		r := ride
+		accepted := append([]models.Booking(nil), acceptedBookings...)
+		pending := append([]models.Booking(nil), pendingBookings...)
+		utils.SubmitBackgroundTask(func(_ context.Context) {
 			passengerIDs := make([]primitive.ObjectID, 0, len(accepted)+len(pending))
 			for _, b := range accepted {
 				passengerIDs = append(passengerIDs, b.PassengerID)
@@ -2434,7 +2587,7 @@ func CompleteRide(c *gin.Context) {
 				p := passengers[pb.PassengerID]
 				notifyAdminForBookingLifecycle(pb, r, string(models.BookingStatusCancelled), "Ride completed before confirmation", p.Name, p.PhoneNumber)
 			}
-		}(ride, acceptedBookings, pendingBookings)
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Ride completed successfully"})
@@ -2491,32 +2644,39 @@ func StartRide(c *gin.Context) {
 		return
 	}
 
-	// Notify all accepted passengers that the ride has started (DB notif + FCM push)
-	go func(startedRideId primitive.ObjectID, ridePickup, rideDropoff string) {
-		notifCtx, notifCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Notify all accepted passengers that the ride has started (bounded background pool)
+	startedRideId, ridePickup, rideDropoff := rideId, ride.Pickup, ride.Dropoff
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		notifCtx, notifCancel := context.WithTimeout(bgCtx, 10*time.Second)
 		defer notifCancel()
-		cursor, err := bookingCollection.Find(notifCtx, bson.M{"rideId": startedRideId, "status": string(models.BookingStatusAccepted)})
+		cursor, err := bookingCollection.Find(
+			notifCtx,
+			bson.M{"rideId": startedRideId, "status": string(models.BookingStatusAccepted)},
+			options.Find().SetProjection(bson.M{"passengerId": 1}),
+		)
 		if err != nil {
 			log.Printf("[StartRide] Failed to query passengers for ride %s: %v", startedRideId.Hex(), err)
 			return
 		}
 		defer cursor.Close(notifCtx)
 		notifiedPassengers := make(map[primitive.ObjectID]bool)
+		var passengerIDs []primitive.ObjectID
 		for cursor.Next(notifCtx) {
 			var b models.Booking
-			if cursor.Decode(&b) == nil {
-				if !notifiedPassengers[b.PassengerID] {
-					notifiedPassengers[b.PassengerID] = true
-					go CreateNotification(b.PassengerID, "🚀 Your Ride Has Started!",
-						"Your ride from "+ridePickup+" to "+rideDropoff+" is now on the way!",
-						"ride_started", startedRideId.Hex(), nil)
-				}
+			if cursor.Decode(&b) == nil && !b.PassengerID.IsZero() && !notifiedPassengers[b.PassengerID] {
+				notifiedPassengers[b.PassengerID] = true
+				passengerIDs = append(passengerIDs, b.PassengerID)
 			}
 		}
 		if err := cursor.Err(); err != nil {
 			log.Printf("[StartRide] Cursor error notifying passengers for ride %s: %v", startedRideId.Hex(), err)
 		}
-	}(rideId, ride.Pickup, ride.Dropoff)
+		for _, pid := range passengerIDs {
+			_ = CreateNotification(pid, "🚀 Your Ride Has Started!",
+				"Your ride from "+ridePickup+" to "+rideDropoff+" is now on the way!",
+				"ride_started", startedRideId.Hex(), nil)
+		}
+	})
 
 	NotifyAdminsAsync(AdminNotificationInput{
 		Title:      "🚀 Ride Started",
@@ -2543,23 +2703,30 @@ func StartRide(c *gin.Context) {
 func MarkNotificationsViewed(c *gin.Context) {
 	userId := c.MustGet("userId").(primitive.ObjectID)
 
-	// SECURITY: Derive role from database, not from user-controlled query parameter
+	// SECURITY: Use AuthMiddleware-validated role from context first to avoid redundant DB read.
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	var userInfo struct {
-		Role string `bson:"role"`
-	}
-	err := usersCollection.FindOne(dbCtx, bson.M{"_id": userId}).Decode(&userInfo)
-	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "User not found"})
+	role := strings.TrimSpace(c.GetString("userRole"))
+	if role == "" {
+		var userInfo struct {
+			Role string `bson:"role"`
+		}
+		err := usersCollection.FindOne(
+			dbCtx,
+			bson.M{"_id": userId},
+			options.FindOne().SetProjection(bson.M{"role": 1}),
+		).Decode(&userInfo)
+		if err != nil {
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "User not found"})
+				return
+			}
+			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to load user profile"})
 			return
 		}
-		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to load user profile"})
-		return
+		role = userInfo.Role
 	}
-	role := userInfo.Role
 
 	var filter bson.M
 	var update bson.M
@@ -2774,17 +2941,24 @@ type retiredBookingNotice struct {
 }
 
 func sendRetiredRideNotices(notices []retiredBookingNotice) {
-	for _, item := range notices {
-		b := item.Booking
-		r := item.Ride
-		bookingHex := b.ID.Hex()
-		go CreateNotification(b.PassengerID, "❌ Ride Cancelled",
-			"Your booking from "+b.Pickup+" to "+b.Dropoff+" was cancelled because the driver replaced the ride ("+r.Pickup+" → "+r.Dropoff+"). Please book another ride.",
-			"booking_status", bookingHex, map[string]string{
-				"bookingId": bookingHex,
-				"url":       "/?openTrips=true",
-			})
+	if len(notices) == 0 {
+		return
 	}
+	copied := make([]retiredBookingNotice, len(notices))
+	copy(copied, notices)
+	utils.SubmitBackgroundTask(func(_ context.Context) {
+		for _, item := range copied {
+			b := item.Booking
+			r := item.Ride
+			bookingHex := b.ID.Hex()
+			_ = CreateNotification(b.PassengerID, "❌ Ride Cancelled",
+				"Your booking from "+b.Pickup+" to "+b.Dropoff+" was cancelled because the driver replaced the ride ("+r.Pickup+" → "+r.Dropoff+"). Please book another ride.",
+				"booking_status", bookingHex, map[string]string{
+					"bookingId": bookingHex,
+					"url":       "/?openTrips=true",
+				})
+		}
+	})
 }
 
 func getRideUsersCollection() *mongo.Collection {
@@ -2995,16 +3169,16 @@ func notifyAdminsForRetiredBookings(notices []retiredBookingNotice, reason strin
 	copied := make([]retiredBookingNotice, len(notices))
 	copy(copied, notices)
 
-	go func(items []retiredBookingNotice, rawReason string) {
-		seenRides := make(map[primitive.ObjectID]bool, len(items))
-		trimmedReason := strings.TrimSpace(rawReason)
-		passengerIDs := make([]primitive.ObjectID, 0, len(items))
-		for _, item := range items {
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		seenRides := make(map[primitive.ObjectID]bool, len(copied))
+		trimmedReason := strings.TrimSpace(reason)
+		passengerIDs := make([]primitive.ObjectID, 0, len(copied))
+		for _, item := range copied {
 			passengerIDs = append(passengerIDs, item.Booking.PassengerID)
 		}
 		passengers := lookupPassengerSummaries(passengerIDs)
 
-		for _, item := range items {
+		for _, item := range copied {
 			r := item.Ride
 			if !r.ID.IsZero() && !seenRides[r.ID] {
 				seenRides[r.ID] = true
@@ -3039,7 +3213,7 @@ func notifyAdminsForRetiredBookings(notices []retiredBookingNotice, reason strin
 			p := passengers[b.PassengerID]
 			notifyAdminForBookingLifecycle(b, r, string(models.BookingStatusCancelled), trimmedReason, p.Name, p.PhoneNumber)
 		}
-	}(copied, reason)
+	})
 }
 
 func maxInt(a, b int) int {

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"raahi-backend/config"
 	"raahi-backend/models"
+	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -43,7 +45,11 @@ func loadAuthorizedBookingChat(
 		return booking, ride, "", config.DBErrorHTTPStatus(err), "Database error fetching booking"
 	}
 
-	if err := rideCollection.FindOne(ctx, bson.M{"_id": booking.RideID}).Decode(&ride); err != nil {
+	if err := rideCollection.FindOne(
+		ctx,
+		bson.M{"_id": booking.RideID},
+		options.FindOne().SetProjection(bson.M{"driverId": 1, "status": 1}),
+	).Decode(&ride); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return booking, ride, "", http.StatusNotFound, "Ride not found"
 		}
@@ -62,7 +68,28 @@ func loadAuthorizedBookingChat(
 	return booking, ride, role, 0, ""
 }
 
+func parseChatSinceParam(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, true
+	}
+	if ms, err := strconv.ParseInt(trimmed, 10, 64); err == nil && ms > 0 {
+		if ms > 1e12 {
+			return time.UnixMilli(ms), true
+		}
+		return time.Unix(ms, 0), true
+	}
+	return time.Time{}, false
+}
+
 // GetMessages returns recent messages for a booking, validating the caller is party to the booking.
+// Supports optional ?limit= (default 100, max 200) and ?since= (RFC3339/Unix) incremental fetch.
 func GetMessages(c *gin.Context) {
 	callerID := c.MustGet("userId").(primitive.ObjectID)
 	bookingIDHex := c.Param("bookingId")
@@ -71,6 +98,9 @@ func GetMessages(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid booking ID"})
 		return
 	}
+
+	limit, _ := parseQueryPagination(c, 100, 200, 0)
+	sinceTime, hasSince := parseChatSinceParam(c.Query("since"))
 
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
@@ -81,8 +111,18 @@ func GetMessages(c *gin.Context) {
 		return
 	}
 
-	opts := options.Find().SetSort(bson.D{{Key: "createdAt", Value: 1}}).SetLimit(200)
-	cursor, err := chatCollection.Find(dbCtx, bson.M{"bookingId": bookingID}, opts)
+	filter := bson.M{"bookingId": bookingID}
+	var opts *options.FindOptions
+	if hasSince {
+		filter["createdAt"] = bson.M{"$gt": sinceTime}
+		opts = options.Find().SetSort(bson.D{{Key: "createdAt", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(limit)
+	} else {
+		// Fetch newest N messages descending, then reverse so client gets chronological order
+		// without silently dropping messages past index 200.
+		opts = options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(limit)
+	}
+
+	cursor, err := chatCollection.Find(dbCtx, filter, opts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch messages"})
 		return
@@ -97,6 +137,12 @@ func GetMessages(c *gin.Context) {
 	if err := cursor.Err(); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to read messages"})
 		return
+	}
+
+	if !hasSince && len(messages) > 1 {
+		for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
+			messages[i], messages[j] = messages[j], messages[i]
+		}
 	}
 
 	if messages == nil {
@@ -172,11 +218,14 @@ func SendMessage(c *gin.Context) {
 	if len(notifText) > 40 {
 		notifText = notifText[:37] + "..."
 	}
-	go func(rID primitive.ObjectID, preview, bHex string) {
+	rID := recipientID
+	preview := notifText
+	bHex := bookingIDHex
+	utils.SubmitBackgroundTask(func(_ context.Context) {
 		if nErr := CreateNotification(rID, "New Message", "💬 "+preview, "chat", bHex, nil); nErr != nil {
 			log.Printf("[Chat] Failed to send chat notification to %s: %v", rID.Hex(), nErr)
 		}
-	}(recipientID, notifText, bookingIDHex)
+	})
 
 	c.JSON(http.StatusCreated, msg)
 }

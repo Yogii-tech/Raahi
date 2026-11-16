@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/http"
+	"strconv"
+	"strings"
 
 	"raahi-backend/config"
 
@@ -11,6 +14,78 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
+
+var (
+	rideListExclusionProjection = bson.M{"routeCoords": 0, "route_coords": 0}
+	errDatabaseUnavailable      = errors.New("database unavailable")
+)
+
+// secondaryReadCollection returns a SecondaryPreferred collection handle for non-transactional
+// read catalogs/analytics, falling back safely to Primary when unavailable.
+func secondaryReadCollection(name string) *mongo.Collection {
+	if col := config.SecondaryCollection(name); col != nil {
+		return col
+	}
+	if config.Database != nil {
+		return config.Database.Collection(name)
+	}
+	return nil
+}
+
+// requireReadCollection resolves a SecondaryPreferred collection handle
+// (or optional fallback), responding with HTTP 503 if MongoDB is uninitialized.
+func requireReadCollection(c *gin.Context, name string, fallback *mongo.Collection) *mongo.Collection {
+	col := secondaryReadCollection(name)
+	if col == nil {
+		col = fallback
+	}
+	if col == nil && c != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Database unavailable"})
+	}
+	return col
+}
+
+// parseQueryPagination parses optional ?limit=, ?page=, ?offset= / ?skip= query parameters
+// with bounded defaults to prevent unbounded list/aggregation responses.
+func parseQueryPagination(c *gin.Context, defaultLimit, maxLimit, maxOffset int64) (limit, offset int64) {
+	limit = defaultLimit
+	if c == nil {
+		return limit, 0
+	}
+
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		if v, err := strconv.ParseInt(rawLimit, 10, 64); err == nil && v >= 1 {
+			if maxLimit > 0 && v > maxLimit {
+				v = maxLimit
+			}
+			limit = v
+		}
+	}
+
+	rawOffset := strings.TrimSpace(c.Query("offset"))
+	if rawOffset == "" {
+		rawOffset = strings.TrimSpace(c.Query("skip"))
+	}
+	if rawOffset != "" {
+		if v, err := strconv.ParseInt(rawOffset, 10, 64); err == nil && v > 0 {
+			if maxOffset > 0 && v > maxOffset {
+				v = maxOffset
+			}
+			offset = v
+			return limit, offset
+		}
+	}
+
+	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
+		if page, err := strconv.ParseInt(rawPage, 10, 64); err == nil && page > 1 {
+			offset = (page - 1) * limit
+			if maxOffset > 0 && offset > maxOffset {
+				offset = maxOffset
+			}
+		}
+	}
+	return limit, offset
+}
 
 // txHTTPError carries an explicit HTTP status code and client-safe message out of
 // a RunInTransaction callback so business/state-machine rejections trigger a clean

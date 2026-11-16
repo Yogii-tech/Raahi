@@ -42,6 +42,8 @@ USER appuser
 # MONGO_URI instead of falling back to ephemeral ./uploads/ or localhost). Override with
 # `-e APP_ENV=development` for local container testing only.
 ENV APP_ENV=production
+# Match 1Gi Cloud Run memory limit so Go GC targets ~850MiB and avoids container OOM kills.
+ENV GOMEMLIMIT=850MiB
 
 # Expose the port the app runs on
 EXPOSE 8080

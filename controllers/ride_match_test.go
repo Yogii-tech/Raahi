@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"raahi-backend/config"
 	"raahi-backend/models"
+	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
@@ -712,23 +715,186 @@ func TestSprint2ComputeTakenSeatsFromBookingsAndRateCleanup(t *testing.T) {
 	expiredKey := "test_expired:" + primitive.NewObjectID().Hex()
 	mixedKey := "test_mixed:" + primitive.NewObjectID().Hex()
 
-	authRateMu.Lock()
-	authRateStore[expiredKey] = []time.Time{now.Add(-30 * time.Minute), now.Add(-20 * time.Minute)}
-	authRateStore[mixedKey] = []time.Time{now.Add(-30 * time.Minute), now.Add(-2 * time.Minute)}
-	authRateMu.Unlock()
+	authRateStore.SetBucketForTest(expiredKey, []time.Time{now.Add(-30 * time.Minute), now.Add(-20 * time.Minute)}, authRateMaxWindow)
+	authRateStore.SetBucketForTest(mixedKey, []time.Time{now.Add(-30 * time.Minute), now.Add(-2 * time.Minute)}, authRateMaxWindow)
+	defer func() {
+		authRateStore.DeleteBucketForTest(expiredKey)
+		authRateStore.DeleteBucketForTest(mixedKey)
+	}()
 
 	cleanupAuthRateStore(now.Add(-15 * time.Minute))
 
-	authRateMu.Lock()
-	_, hasExpired := authRateStore[expiredKey]
-	mixedEntries := append([]time.Time(nil), authRateStore[mixedKey]...)
-	delete(authRateStore, mixedKey)
-	authRateMu.Unlock()
-
-	if hasExpired {
+	if _, hasExpired := authRateStore.GetBucketCountForTest(expiredKey); hasExpired {
 		t.Errorf("expected expired bucket %q to be evicted from authRateStore", expiredKey)
 	}
-	if len(mixedEntries) != 1 {
-		t.Errorf("expected mixed bucket %q to retain 1 active entry after eviction, got %d", mixedKey, len(mixedEntries))
+	if mixedCount, ok := authRateStore.GetBucketCountForTest(mixedKey); !ok || mixedCount != 1 {
+		t.Errorf("expected mixed bucket %q to retain 1 active entry after eviction, got %d (ok=%v)", mixedKey, mixedCount, ok)
+	}
+}
+
+func TestPaginationAndRefreshTokenCGNATIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("JWT_SECRET", "test-secret-key-1234567890123456")
+
+	// 1. parseRecentRidesLimit clamps 0 and oversized values cleanly (never returns 0 to Mongo $limit)
+	if got := parseRecentRidesLimit(""); got != 5 {
+		t.Errorf("empty limit = %d, want 5", got)
+	}
+	if got := parseRecentRidesLimit("0"); got != 100 {
+		t.Errorf("limit=0 = %d, want 100", got)
+	}
+	if got := parseRecentRidesLimit("9999"); got != 100 {
+		t.Errorf("limit=9999 = %d, want 100", got)
+	}
+	if got := parseRecentRidesLimit("-3"); got != 5 {
+		t.Errorf("limit=-3 = %d, want 5", got)
+	}
+	if got := parseRecentRidesLimit("25"); got != 25 {
+		t.Errorf("limit=25 = %d, want 25", got)
+	}
+
+	// 2. parseQueryPagination & paginateRideResponses
+	wPag := httptest.NewRecorder()
+	cPag, _ := gin.CreateTestContext(wPag)
+	cPag.Request = httptest.NewRequest(http.MethodGet, "/api/rides/available?page=2&limit=3", nil)
+	lim, off := parseQueryPagination(cPag, 100, 100, 1000)
+	if lim != 3 || off != 3 {
+		t.Fatalf("parseQueryPagination(page=2,limit=3) = (%d, %d), want (3, 3)", lim, off)
+	}
+
+	items := make([]RideResponse, 8)
+	for i := range items {
+		items[i] = RideResponse{
+			Ride:           models.Ride{PricePerSeat: float64((i + 1) * 100)},
+			MatchType:      "full",
+			IsPartialMatch: false,
+		}
+	}
+	sortRideResponses(items)
+	page2 := paginateRideResponses(items, lim, off)
+	if len(page2) != 3 || page2[0].PricePerSeat != 500 || page2[2].PricePerSeat != 300 {
+		t.Fatalf("unexpected page2 slice: %#v", page2)
+	}
+
+	// 3. parseChatSinceParam supports RFC3339 and Unix milliseconds
+	if tm, ok := parseChatSinceParam("2026-11-16T10:00:00Z"); !ok || tm.IsZero() {
+		t.Errorf("expected RFC3339 timestamp to parse")
+	}
+	if tm, ok := parseChatSinceParam("1763287200000"); !ok || tm.Unix() != 1763287200 {
+		t.Errorf("expected Unix ms timestamp to parse cleanly, got (%v, %v)", tm, ok)
+	}
+
+	// 4. RefreshToken CGNAT isolation: exhausting userA's 30/min quota behind shared IP
+	//    must NOT rate-limit userB behind the exact same CGNAT IP.
+	userA := primitive.NewObjectID()
+	userB := primitive.NewObjectID()
+	sharedIP := "203.0.113.77"
+	defer func() {
+		authRateStore.DeleteBucketForTest("refresh_ip:" + sharedIP)
+		authRateStore.DeleteBucketForTest("refresh_user:" + userA.Hex())
+		authRateStore.DeleteBucketForTest("refresh_user:" + userB.Hex())
+	}()
+
+	tokA, err := utils.GenerateRefreshToken(userA, 1)
+	if err != nil {
+		t.Fatalf("GenerateRefreshToken A: %v", err)
+	}
+	tokB, err := utils.GenerateRefreshToken(userB, 1)
+	if err != nil {
+		t.Fatalf("GenerateRefreshToken B: %v", err)
+	}
+
+	for i := 0; i < 30; i++ {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", bytes.NewBufferString(`{"refresh_token":"`+tokA+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.RemoteAddr = sharedIP + ":1000"
+		RefreshToken(c)
+		if w.Code == http.StatusTooManyRequests {
+			t.Fatalf("userA attempt %d unexpectedly rate-limited", i+1)
+		}
+	}
+
+	wA31 := httptest.NewRecorder()
+	cA31, _ := gin.CreateTestContext(wA31)
+	cA31.Request = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", bytes.NewBufferString(`{"refresh_token":"`+tokA+`"}`))
+	cA31.Request.Header.Set("Content-Type", "application/json")
+	cA31.Request.RemoteAddr = sharedIP + ":1000"
+	RefreshToken(cA31)
+	if wA31.Code != http.StatusTooManyRequests {
+		t.Fatalf("userA 31st attempt got %d, want 429", wA31.Code)
+	}
+
+	wB1 := httptest.NewRecorder()
+	cB1, _ := gin.CreateTestContext(wB1)
+	cB1.Request = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", bytes.NewBufferString(`{"refresh_token":"`+tokB+`"}`))
+	cB1.Request.Header.Set("Content-Type", "application/json")
+	cB1.Request.RemoteAddr = sharedIP + ":2000"
+	RefreshToken(cB1)
+	if wB1.Code == http.StatusTooManyRequests {
+		t.Fatalf("userB behind same CGNAT IP was wrongly rate-limited by userA (status 429)")
+	}
+}
+
+func TestAvailableRidesPipelineOrderAndReadNilGuards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 1. Verify GetAvailableRides pipeline puts $match BEFORE $sort/$limit and excludes routeCoords
+	matchStage := bson.M{"status": "available", "date": "2026-11-16"}
+	pipeline := buildAvailableRidesSearchPipeline(matchStage, 400)
+	if len(pipeline) != 4 {
+		t.Fatalf("expected 4 pipeline stages, got %d", len(pipeline))
+	}
+	if len(pipeline[0]) == 0 || pipeline[0][0].Key != "$match" {
+		t.Fatalf("stage 0 must be $match so filtering occurs before $limit, got %#v", pipeline[0])
+	}
+	if len(pipeline[1]) == 0 || pipeline[1][0].Key != "$sort" {
+		t.Fatalf("stage 1 must be $sort, got %#v", pipeline[1])
+	}
+	if len(pipeline[2]) == 0 || pipeline[2][0].Key != "$limit" || pipeline[2][0].Value != int64(400) {
+		t.Fatalf("stage 2 must be $limit:400 after $match/$sort, got %#v", pipeline[2])
+	}
+	if len(pipeline[3]) == 0 || pipeline[3][0].Key != "$project" {
+		t.Fatalf("stage 3 must be $project, got %#v", pipeline[3])
+	}
+	proj, ok := pipeline[3][0].Value.(bson.M)
+	if !ok || proj["routeCoords"] != 0 || proj["route_coords"] != 0 {
+		t.Fatalf("unexpected ride list exclusion projection: %#v", pipeline[3][0].Value)
+	}
+
+	// 2. Verify secondary-read handlers return 503 cleanly when DB/collections are uninitialized
+	origDB := config.Database
+	origRideCol := rideCollection
+	origBookingCol := bookingCollection
+	origRecentCol := recentRoutesCollection
+	config.Database = nil
+	rideCollection = nil
+	bookingCollection = nil
+	recentRoutesCollection = nil
+	t.Cleanup(func() {
+		config.Database = origDB
+		rideCollection = origRideCol
+		bookingCollection = origBookingCol
+		recentRoutesCollection = origRecentCol
+	})
+
+	wAvail := httptest.NewRecorder()
+	cAvail, _ := gin.CreateTestContext(wAvail)
+	cAvail.Request = httptest.NewRequest(http.MethodGet, "/api/rides/available?pickup=Haldwani&dropoff=Almora", nil)
+	GetAvailableRides(cAvail)
+	if wAvail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GetAvailableRides with nil DB = %d, want 503", wAvail.Code)
+	}
+
+	for _, role := range []string{"driver", "passenger"} {
+		wRec := httptest.NewRecorder()
+		cRec, _ := gin.CreateTestContext(wRec)
+		cRec.Request = httptest.NewRequest(http.MethodGet, "/api/rides/recent?role="+role, nil)
+		cRec.Set("userId", primitive.NewObjectID())
+		GetRecentRides(cRec)
+		if wRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GetRecentRides(%s) with nil DB = %d, want 503", role, wRec.Code)
+		}
 	}
 }

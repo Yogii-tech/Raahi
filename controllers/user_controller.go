@@ -11,12 +11,15 @@ import (
 	"time"
 
 	"raahi-backend/config"
+	"raahi-backend/middleware"
 	"raahi-backend/models"
+	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const maxFCMTokensPerUser = 20
@@ -34,7 +37,7 @@ func GetTrustedContacts(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	err := userProfileCollection.FindOne(dbCtx, bson.M{"_id": userId}).Decode(&user)
+	err := userProfileCollection.FindOne(dbCtx, bson.M{"_id": userId}, options.FindOne().SetProjection(bson.M{"trusted_contacts": 1})).Decode(&user)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
@@ -95,6 +98,7 @@ func UpdateTrustedContacts(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Trusted contacts updated successfully", "contacts": contacts})
 }
@@ -372,20 +376,23 @@ func UpdateProfile(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Profile verification state changed concurrently. Please refresh and try again."})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
 	isNewProfileRegistration := currentUser.Role == "" && effectiveRole != ""
 	vehicleAddedOrUpdated := (currentUser.Vehicle == nil && body.Vehicle != nil) ||
 		(effectiveRole == "driver" && body.Vehicle != nil && currentUser.Vehicle != nil && currentUser.Vehicle.RatePerKm != body.Vehicle.RatePerKm)
 
 	if isFirstSubmission {
-		go CreateNotification(
-			userId,
-			"Documents Submitted Successfully",
-			"Your vehicle documents have been submitted and are under review. You will be notified once the admin approves or rejects your application.",
-			"document_verification",
-			"",
-			nil,
-		)
+		utils.SubmitBackgroundTask(func(_ context.Context) {
+			_ = CreateNotification(
+				userId,
+				"Documents Submitted Successfully",
+				"Your vehicle documents have been submitted and are under review. You will be notified once the admin approves or rejects your application.",
+				"document_verification",
+				"",
+				nil,
+			)
+		})
 
 		meta := map[string]string{
 			"driverId":   userId.Hex(),
@@ -409,14 +416,16 @@ func UpdateProfile(c *gin.Context) {
 			Metadata:   meta,
 		})
 	} else if isResubmission {
-		go CreateNotification(
-			userId,
-			"Documents Resubmitted",
-			"Your vehicle documents have been resubmitted and are under review.",
-			"document_verification",
-			"",
-			nil,
-		)
+		utils.SubmitBackgroundTask(func(_ context.Context) {
+			_ = CreateNotification(
+				userId,
+				"Documents Resubmitted",
+				"Your vehicle documents have been resubmitted and are under review.",
+				"document_verification",
+				"",
+				nil,
+			)
+		})
 
 		meta := map[string]string{
 			"driverId":   userId.Hex(),
@@ -487,7 +496,11 @@ func GetProfile(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	err := userProfileCollection.FindOne(dbCtx, bson.M{"_id": userId}).Decode(&user)
+	err := userProfileCollection.FindOne(
+		dbCtx,
+		bson.M{"_id": userId},
+		options.FindOne().SetProjection(bson.M{"otp": 0, "otp_expiry": 0, "fcm_token": 0, "fcm_tokens": 0, "token_version": 0}),
+	).Decode(&user)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
@@ -548,6 +561,7 @@ func Logout(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
 	if token := strings.TrimSpace(body.FCMToken); token != "" {
 		if fcmErr := removeUserFCMToken(dbCtx, userId, token); fcmErr != nil {
@@ -612,6 +626,7 @@ func UpdateFCMToken(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
 	c.JSON(http.StatusOK, gin.H{"message": "FCM token updated"})
 }

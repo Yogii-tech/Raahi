@@ -166,10 +166,17 @@ func SendPushToTokensErr(tokens []string, title, body string, data map[string]st
 
 // removeFCMToken cleans up stale tokens from the database when a user uninstalls the app or token expires
 func removeFCMToken(token string) {
+	removeFCMTokenWithContext(context.Background(), token)
+}
+
+func removeFCMTokenWithContext(parent context.Context, token string) {
 	if config.Database == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	usersCol := config.Database.Collection("users")
@@ -331,7 +338,10 @@ func SendPushNotification(fcmToken, title, body string, data map[string]string) 
 
 		if messaging.IsUnregistered(err) {
 			log.Printf("[FCM] Token is unregistered. Cleaning up DB...")
-			go removeFCMToken(fcmToken)
+			tok := fcmToken
+			SubmitBackgroundTask(func(bgCtx context.Context) {
+				removeFCMTokenWithContext(bgCtx, tok)
+			})
 			return fmt.Errorf("FCM token is unregistered/invalid: %v", err)
 		}
 
@@ -422,11 +432,12 @@ func SendMulticastPushErr(tokens []string, title, body string, data map[string]s
 
 	// Clean up any stale tokens in bulk
 	if len(staleTokens) > 0 {
-		go func(tokensToRemove []string) {
+		tokensToRemove := append([]string(nil), staleTokens...)
+		SubmitBackgroundTask(func(bgCtx context.Context) {
 			if config.Database == nil {
 				return
 			}
-			ctxCleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctxCleanup, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 			defer cancel()
 
 			usersCol := config.Database.Collection("users")
@@ -445,7 +456,7 @@ func SendMulticastPushErr(tokens []string, title, body string, data map[string]s
 			} else {
 				log.Printf("[FCM] Successfully removed %d stale tokens", len(tokensToRemove))
 			}
-		}(staleTokens)
+		})
 	}
 
 	if totalSuccess == 0 && firstErr != nil {

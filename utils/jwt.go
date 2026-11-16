@@ -2,8 +2,10 @@ package utils
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -11,7 +13,21 @@ import (
 	"raahi-backend/config"
 )
 
-func getJwtSecret() []byte {
+var (
+	jwtTestDetectOnce sync.Once
+	jwtInTestBinary   bool
+	jwtProdSecretOnce sync.Once
+	jwtProdSecret     []byte
+)
+
+func isRunningUnderGoTest() bool {
+	jwtTestDetectOnce.Do(func() {
+		jwtInTestBinary = flag.Lookup("test.v") != nil
+	})
+	return jwtInTestBinary
+}
+
+func loadJwtSecretFromEnv() []byte {
 	secret := os.Getenv("JWT_SECRET")
 	if secret == "" {
 		if config.IsProductionEnv(os.Getenv("APP_ENV")) {
@@ -23,6 +39,16 @@ func getJwtSecret() []byte {
 		secret = "raahi-dev-secret-do-not-use-in-production-32chars"
 	}
 	return []byte(secret)
+}
+
+func getJwtSecret() []byte {
+	if isRunningUnderGoTest() {
+		return loadJwtSecretFromEnv()
+	}
+	jwtProdSecretOnce.Do(func() {
+		jwtProdSecret = loadJwtSecretFromEnv()
+	})
+	return jwtProdSecret
 }
 
 func GenerateJWT(userId primitive.ObjectID, tokenVersion int) (string, error) {

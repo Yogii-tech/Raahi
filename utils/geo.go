@@ -1,40 +1,42 @@
 package utils
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
 	"net/url"
-	"raahi-backend/models"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"raahi-backend/models"
 )
 
 var (
-	geoCache      = make(map[string][2]float64)
-	geoCacheMutex sync.RWMutex
+	nominatimBaseURL = "https://nominatim.openstreetmap.org"
+	osrmBaseURL      = "http://router.project-osrm.org"
 )
 
-// CacheGeocode allows external controllers to seed the geocode cache
+type osrmRouteResult struct {
+	Coords    [][2]float64 `json:"coords"`
+	DistanceM float64      `json:"distanceM"`
+}
+
+// CacheGeocode allows external controllers to seed the bounded L1 geocode cache.
 func CacheGeocode(location string, lat, lon float64) {
 	cleanLoc := strings.ToLower(strings.TrimSpace(location))
 	if cleanLoc == "" {
 		return
 	}
-	geoCacheMutex.Lock()
-	// SECURITY: Limit cache size to prevent memory exhaustion attacks
-	if len(geoCache) >= 5000 {
-		// Evict all entries (simple strategy; a production system would use LRU)
-		geoCache = make(map[string][2]float64)
-	}
-	geoCache[cleanLoc] = [2]float64{lat, lon}
-	geoCacheMutex.Unlock()
+	geoL1Cache.Set("geocode:"+cleanLoc, [2]float64{lat, lon}, geocodeL1TTL, geoNow())
 }
 
-// HaversineKm calculates the distance between two points in kilometers
+// HaversineKm calculates the distance between two points in kilometers.
 func HaversineKm(lat1, lon1, lat2, lon2 float64) float64 {
 	const R = 6371.0 // Earth's radius in km
 	dLat := (lat2 - lat1) * (math.Pi / 180.0)
@@ -46,17 +48,54 @@ func HaversineKm(lat1, lon1, lat2, lon2 float64) float64 {
 	return R * c
 }
 
-// GetRouteFromOSRM fetches the road biology coordinates from OSRM
+// GetRouteFromOSRM fetches road geometry coordinates from OSRM.
 func GetRouteFromOSRM(startLat, startLon, endLat, endLon float64) ([][2]float64, float64, error) {
-	osrmURL := fmt.Sprintf("http://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline",
-		startLon, startLat, endLon, endLat)
+	return GetRouteFromOSRMContext(context.Background(), startLat, startLon, endLat, endLon)
+}
 
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Get(osrmURL)
+// GetRouteFromOSRMContext fetches road geometry coordinates from OSRM using
+// L1/L2 caching, singleflight deduplication, and pooled HTTP transport.
+func GetRouteFromOSRMContext(ctx context.Context, startLat, startLon, endLat, endLon float64) ([][2]float64, float64, error) {
+	cacheKey := fmt.Sprintf("osrm:%.4f,%.4f:%.4f,%.4f", startLat, startLon, endLat, endLon)
+
+	res, err := fetchWithGeoCache(
+		ctx,
+		cacheKey,
+		geoL1Cache,
+		osrmL1TTL,
+		osrmL2TTL,
+		6*time.Second,
+		func(fetchCtx context.Context) (osrmRouteResult, error) {
+			return fetchOSRMRouteUncached(fetchCtx, startLat, startLon, endLat, endLon)
+		},
+	)
 	if err != nil {
 		return nil, 0, err
 	}
+	copied := make([][2]float64, len(res.Coords))
+	copy(copied, res.Coords)
+	return copied, res.DistanceM, nil
+}
+
+func fetchOSRMRouteUncached(ctx context.Context, startLat, startLon, endLat, endLon float64) (osrmRouteResult, error) {
+	osrmURL := fmt.Sprintf("%s/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline",
+		strings.TrimRight(osrmBaseURL, "/"), startLon, startLat, endLon, endLat)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, osrmURL, nil)
+	if err != nil {
+		return osrmRouteResult{}, err
+	}
+	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
+
+	resp, err := getExternalHTTPClient(4 * time.Second).Do(req)
+	if err != nil {
+		return osrmRouteResult{}, err
+	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return osrmRouteResult{}, fmt.Errorf("OSRM status %d", resp.StatusCode)
+	}
 
 	var result struct {
 		Routes []struct {
@@ -65,17 +104,19 @@ func GetRouteFromOSRM(startLat, startLon, endLat, endLon float64) ([][2]float64,
 		} `json:"routes"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, 0, err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
+		return osrmRouteResult{}, err
 	}
 
 	if len(result.Routes) == 0 {
-		return nil, 0, fmt.Errorf("no route found")
+		return osrmRouteResult{}, fmt.Errorf("no route found")
 	}
 
-	// Decode polyline (manual decode for precision or use a library)
 	coords := decodePolyline(result.Routes[0].Geometry)
-	return coords, result.Routes[0].Distance, nil
+	return osrmRouteResult{
+		Coords:    coords,
+		DistanceM: result.Routes[0].Distance,
+	}, nil
 }
 
 func decodePolyline(encoded string) [][2]float64 {
@@ -135,19 +176,47 @@ func decodePolyline(encoded string) [][2]float64 {
 	return coords
 }
 
-// ReverseGeocode turns lat/lon into a location name using Nominatim (OSM)
+// ReverseGeocode turns lat/lon into a location name using Nominatim (OSM).
 func ReverseGeocode(lat, lon float64) (string, error) {
-	nominatimURL := fmt.Sprintf("https://nominatim.openstreetmap.org/reverse?format=json&lat=%.6f&lon=%.6f&zoom=14&addressdetails=1", lat, lon)
+	return ReverseGeocodeContext(context.Background(), lat, lon)
+}
 
-	req, _ := http.NewRequest("GET", nominatimURL, nil)
+// ReverseGeocodeContext resolves lat/lon to a stop name using quantized (~11m)
+// 4-decimal L1/L2 caching and singleflight deduplication.
+func ReverseGeocodeContext(ctx context.Context, lat, lon float64) (string, error) {
+	cacheKey := fmt.Sprintf("revgeo:%.4f,%.4f", lat, lon)
+	return fetchWithGeoCache(
+		ctx,
+		cacheKey,
+		geoL1Cache,
+		revGeoL1TTL,
+		revGeoL2TTL,
+		6*time.Second,
+		func(fetchCtx context.Context) (string, error) {
+			return fetchReverseGeocodeUncached(fetchCtx, lat, lon)
+		},
+	)
+}
+
+func fetchReverseGeocodeUncached(ctx context.Context, lat, lon float64) (string, error) {
+	nominatimURL := fmt.Sprintf("%s/reverse?format=json&lat=%.6f&lon=%.6f&zoom=14&addressdetails=1",
+		strings.TrimRight(nominatimBaseURL, "/"), lat, lon)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nominatimURL, nil)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := getExternalHTTPClient(5 * time.Second).Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("nominatim reverse status %d", resp.StatusCode)
+	}
 
 	var result struct {
 		DisplayName string `json:"display_name"`
@@ -160,11 +229,10 @@ func ReverseGeocode(lat, lon float64) (string, error) {
 		} `json:"address"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return "", err
 	}
 
-	// Prefer village/town/city name over the long display name
 	if result.Address.Village != "" {
 		return result.Address.Village, nil
 	}
@@ -178,56 +246,85 @@ func ReverseGeocode(lat, lon float64) (string, error) {
 		return result.Address.Suburb, nil
 	}
 
-	// Fallback to first part of display name
 	parts := strings.Split(result.DisplayName, ",")
-	if len(parts) > 0 {
+	if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
 		return strings.TrimSpace(parts[0]), nil
 	}
 
 	return "Unknown Stop", nil
 }
 
-// Geocode turns a location name into lat/lon using Nominatim (OSM)
+// Geocode turns a location name into lat/lon using Nominatim (OSM).
 func Geocode(location string) (float64, float64, error) {
+	return GeocodeContext(context.Background(), location)
+}
+
+// GeocodeContext resolves a location string to coordinates using bounded L1/L2 caching
+// and singleflight deduplication.
+func GeocodeContext(ctx context.Context, location string) (float64, float64, error) {
 	cleanLoc := strings.ToLower(strings.TrimSpace(location))
-
-	// 1. Check in-memory geocode cache
-	geoCacheMutex.RLock()
-	if coords, ok := geoCache[cleanLoc]; ok {
-		geoCacheMutex.RUnlock()
-		return coords[0], coords[1], nil
+	if cleanLoc == "" {
+		return 0, 0, fmt.Errorf("empty location")
 	}
-	geoCacheMutex.RUnlock()
 
-	// Hardcoded fix for extremely common local villages missing in OSM/Nominatim
+	// Hardcoded fix for common local villages missing in OSM/Nominatim
 	knownLocations := map[string][2]float64{
-		"reema": {29.833, 79.800}, // Reema, Bageshwar district
+		"reema": {29.833, 79.800},
 		"rima":  {29.833, 79.800},
 	}
-
 	if coords, ok := knownLocations[cleanLoc]; ok {
-		log.Printf("Using hardcoded coordinates for known location: %s -> %v", location, coords)
 		return coords[0], coords[1], nil
 	}
 
-	// Improve accuracy by ensuring we search in Uttarakhand and specifically for cities/towns
+	coords, err := fetchWithGeoCache(
+		ctx,
+		"geocode:"+cleanLoc,
+		geoL1Cache,
+		geocodeL1TTL,
+		geocodeL2TTL,
+		8*time.Second,
+		func(fetchCtx context.Context) ([2]float64, error) {
+			lat, lon, gErr := fetchGeocodeUncached(fetchCtx, location, 0)
+			if gErr != nil {
+				return [2]float64{}, gErr
+			}
+			return [2]float64{lat, lon}, nil
+		},
+	)
+	if err != nil {
+		return 0, 0, err
+	}
+	return coords[0], coords[1], nil
+}
+
+func fetchGeocodeUncached(ctx context.Context, location string, depth int) (float64, float64, error) {
+	if depth > 2 {
+		return 0, 0, fmt.Errorf("location not found: %s", location)
+	}
+
 	query := location
 	if !strings.Contains(strings.ToLower(location), "india") {
 		query = location + ", Uttarakhand, India"
 	}
 
-	// SECURITY: Use url.QueryEscape to prevent URL injection via user-supplied query
-	nominatimURL := fmt.Sprintf("https://nominatim.openstreetmap.org/search?format=json&q=%s&limit=5", url.QueryEscape(query))
+	nominatimURL := fmt.Sprintf("%s/search?format=json&q=%s&limit=5",
+		strings.TrimRight(nominatimBaseURL, "/"), url.QueryEscape(query))
 
-	req, _ := http.NewRequest("GET", nominatimURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nominatimURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
 	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
 
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := getExternalHTTPClient(3 * time.Second).Do(req)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, 0, fmt.Errorf("nominatim geocode status %d", resp.StatusCode)
+	}
 
 	var results []struct {
 		Lat         string `json:"lat"`
@@ -237,19 +334,17 @@ func Geocode(location string) (float64, float64, error) {
 		Class       string `json:"class"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&results); err != nil {
 		return 0, 0, err
 	}
 
 	if len(results) == 0 {
-		// Fallback only if we haven't already tried a wider India search
 		if !strings.Contains(query, "India") {
-			return Geocode(location + ", India")
+			return fetchGeocodeUncached(ctx, location+", India", depth+1)
 		}
 		return 0, 0, fmt.Errorf("location not found: %s", location)
 	}
 
-	// Priority types we want for routing
 	priorityTypes := map[string]bool{
 		"town":    true,
 		"city":    true,
@@ -266,17 +361,13 @@ func Geocode(location string) (float64, float64, error) {
 		}
 	}
 
-	// If no town/city found in top results, try a second search explicitly for 'town'
-	// (Unless we are already searching for town to avoid infinite recursion)
-	if bestMatchIdx == -1 && !strings.Contains(strings.ToLower(location), " town") {
+	if bestMatchIdx == -1 && !strings.Contains(strings.ToLower(location), " town") && depth == 0 {
 		log.Printf("No town/city found for '%s', retrying with ' town' suffix...", location)
-		lat, lon, err := Geocode(location + " town")
-		if err == nil {
+		if lat, lon, err := fetchGeocodeUncached(ctx, location+" town", depth+1); err == nil {
 			return lat, lon, nil
 		}
 	}
 
-	// If still no priority match, pick the first non-administrative result if it exists, otherwise just the first result
 	if bestMatchIdx == -1 {
 		bestMatchIdx = 0
 		for i, res := range results {
@@ -287,9 +378,6 @@ func Geocode(location string) (float64, float64, error) {
 		}
 	}
 
-	log.Printf("Geocoded '%s' (Query: '%s') -> Selected #%d '%s' [Type: %s, Class: %s] (Lat: %s, Lon: %s)",
-		location, query, bestMatchIdx+1, results[bestMatchIdx].DisplayName, results[bestMatchIdx].Type, results[bestMatchIdx].Class, results[bestMatchIdx].Lat, results[bestMatchIdx].Lon)
-
 	var lat, lon float64
 	if n, scanErr := fmt.Sscanf(results[bestMatchIdx].Lat, "%f", &lat); scanErr != nil || n != 1 {
 		return 0, 0, fmt.Errorf("invalid latitude from geocoder: %q", results[bestMatchIdx].Lat)
@@ -298,18 +386,100 @@ func Geocode(location string) (float64, float64, error) {
 		return 0, 0, fmt.Errorf("invalid longitude from geocoder: %q", results[bestMatchIdx].Lon)
 	}
 
-	// Update cache
-	geoCacheMutex.Lock()
-	geoCache[cleanLoc] = [2]float64{lat, lon}
-	geoCacheMutex.Unlock()
-
 	return lat, lon, nil
 }
 
-// DiscoverIntermediateStops find villages and towns along a road path holistically
+// SearchLocationsContext queries Nominatim location search with L1/L2 caching
+// and singleflight coalescing, seeding Geocode L1 entries from the results.
+func SearchLocationsContext(ctx context.Context, query string) ([]map[string]interface{}, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return []map[string]interface{}{}, nil
+	}
+	cacheKey := "search:" + strings.ToLower(trimmed)
+
+	results, err := fetchWithGeoCache(
+		ctx,
+		cacheKey,
+		geoL1Cache,
+		searchL1TTL,
+		searchL2TTL,
+		5*time.Second,
+		func(fetchCtx context.Context) ([]map[string]interface{}, error) {
+			return fetchSearchLocationsUncached(fetchCtx, trimmed)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	copied := make([]map[string]interface{}, len(results))
+	copy(copied, results)
+	return copied, nil
+}
+
+func fetchSearchLocationsUncached(ctx context.Context, query string) ([]map[string]interface{}, error) {
+	searchURL := strings.TrimRight(nominatimBaseURL, "/") + "/search?format=json&limit=8&q=" + url.QueryEscape(query)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
+
+	resp, err := getExternalHTTPClient(4 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("nominatim search status %d", resp.StatusCode)
+	}
+
+	var results []map[string]interface{}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&results); err != nil {
+		return nil, err
+	}
+	if results == nil {
+		results = []map[string]interface{}{}
+	}
+
+	for _, res := range results {
+		latStr, okLat := res["lat"].(string)
+		lonStr, okLon := res["lon"].(string)
+		displayStr, okDisp := res["display_name"].(string)
+		if okLat && okLon && okDisp {
+			var lat, lon float64
+			if _, errLat := fmt.Sscanf(latStr, "%f", &lat); errLat == nil {
+				if _, errLon := fmt.Sscanf(lonStr, "%f", &lon); errLon == nil {
+					CacheGeocode(displayStr, lat, lon)
+					parts := strings.Split(displayStr, ",")
+					if len(parts) > 0 {
+						CacheGeocode(parts[0], lat, lon)
+					}
+				}
+			}
+		}
+	}
+
+	return results, nil
+}
+
+// DiscoverIntermediateStops finds villages and towns along a road path.
 func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampleIntervalKm float64) ([]models.StopInfo, [][2]float64, float64, error) {
+	return DiscoverIntermediateStopsContext(context.Background(), startLat, startLon, endLat, endLon, sampleIntervalKm)
+}
+
+// DiscoverIntermediateStopsContext fetches OSRM geometry and then runs Overpass village
+// discovery plus start/end reverse geocoding in parallel within ctx.
+func DiscoverIntermediateStopsContext(ctx context.Context, startLat, startLon, endLat, endLon float64, sampleIntervalKm float64) ([]models.StopInfo, [][2]float64, float64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	// 1. Get route geometry from OSRM
-	routeCoords, totalDistM, err := GetRouteFromOSRM(startLat, startLon, endLat, endLon)
+	routeCoords, totalDistM, err := GetRouteFromOSRMContext(ctx, startLat, startLon, endLat, endLon)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("OSRM route error: %w", err)
 	}
@@ -318,16 +488,42 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 		return nil, routeCoords, totalDistM, fmt.Errorf("route too short")
 	}
 
-	// 2. Holistic Discovery using Overpass API (Finds all villages within 1.5km of path)
-	rawVillages, err := GetVillagesAlongRoute(routeCoords)
-	if err != nil {
-		log.Printf("Holistic Overpass discovery failed: %v. Falling back to start/end only.", err)
+	// 2. Parallelize Overpass discovery + start/end reverse geocoding
+	var (
+		rawVillages       []Landmark
+		villagesErr       error
+		startName, endName string
+		startErr, endErr   error
+		wg                sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		rawVillages, villagesErr = GetVillagesAlongRouteContext(ctx, routeCoords)
+	}()
+	go func() {
+		defer wg.Done()
+		startName, startErr = ReverseGeocodeContext(ctx, startLat, startLon)
+	}()
+	go func() {
+		defer wg.Done()
+		endName, endErr = ReverseGeocodeContext(ctx, endLat, endLon)
+	}()
+	wg.Wait()
+
+	if villagesErr != nil {
+		log.Printf("Holistic Overpass discovery failed: %v. Falling back to start/end only.", villagesErr)
+	}
+	if startErr != nil {
+		log.Printf("⚠️ ReverseGeocode start failed: %v", startErr)
+	}
+	if endErr != nil {
+		log.Printf("⚠️ ReverseGeocode end failed: %v", endErr)
 	}
 
 	// 3. Convert to StopInfo and sort by true distance along the polyline
 	var stops []models.StopInfo
 
-	// Calculate cumulative distances along the polyline for accurate stop mapping
 	polyDistances := make([]float64, len(routeCoords))
 	totalPolyM := 0.0
 	for i := 1; i < len(routeCoords); i++ {
@@ -335,11 +531,6 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 		polyDistances[i] = totalPolyM
 	}
 
-	// Always add start point (at 0m)
-	startName, err := ReverseGeocode(startLat, startLon)
-	if err != nil {
-		log.Printf("⚠️ ReverseGeocode start failed: %v", err)
-	}
 	if strings.TrimSpace(startName) == "" {
 		startName = "Origin"
 	}
@@ -349,8 +540,7 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 	seenNames[strings.ToLower(strings.TrimSpace(startName))] = true
 
 	for _, v := range rawVillages {
-		// Find the closest point on the route polyline to map the village to a road distance
-		minDistToPoly := 1500.0 // 1.5km threshold (same as Overpass radius)
+		minDistToPoly := 1500.0
 		bestDistOnPoly := -1.0
 
 		for i, coord := range routeCoords {
@@ -361,17 +551,14 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 			}
 		}
 
-		// Skip if too far from road or if distance couldn't be determined
 		if bestDistOnPoly < 0 {
 			continue
 		}
 
-		// Don't add if it's too close to start or end (already handled)
 		if bestDistOnPoly < 500 || (totalDistM-bestDistOnPoly) < 500 {
 			continue
 		}
 
-		// Avoid duplicates with start/end names
 		normName := strings.ToLower(strings.TrimSpace(v.Name))
 		if seenNames[normName] {
 			continue
@@ -386,11 +573,6 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 		})
 	}
 
-	// Add end point (at totalDistM from OSRM)
-	endName, err := ReverseGeocode(endLat, endLon)
-	if err != nil {
-		log.Printf("⚠️ ReverseGeocode end failed: %v", err)
-	}
 	if strings.TrimSpace(endName) == "" {
 		endName = "Destination"
 	}
@@ -399,14 +581,10 @@ func DiscoverIntermediateStops(startLat, startLon, endLat, endLon float64, sampl
 		stops = append(stops, models.StopInfo{Name: endName, DistanceM: totalDistM, Lat: endLat, Lon: endLon})
 	}
 
-	// 4. Sequence Sort by DistanceM
-	for i := 0; i < len(stops); i++ {
-		for j := i + 1; j < len(stops); j++ {
-			if stops[i].DistanceM > stops[j].DistanceM {
-				stops[i], stops[j] = stops[j], stops[i]
-			}
-		}
-	}
+	// 4. Sequence sort by DistanceM
+	sort.Slice(stops, func(i, j int) bool {
+		return stops[i].DistanceM < stops[j].DistanceM
+	})
 
 	return stops, routeCoords, totalDistM, nil
 }
@@ -417,27 +595,22 @@ func FuzzyMatch(s1, s2 string) bool {
 	if s1 == "" || s2 == "" {
 		return false
 	}
-	// Strict inclusion check instead of loose soundex/levenshtein
 	return strings.Contains(s1, s2) || strings.Contains(s2, s1)
 }
 
 // MatchStopInRoute checks if a search term matches any stop in the route.
-// Uses case-insensitive substring matching.
-// Returns the index and StopInfo if found, or -1 and empty StopInfo if not.
 func MatchStopInRoute(stops []models.StopInfo, searchTerm string) (int, models.StopInfo) {
 	searchLower := strings.TrimSpace(strings.ToLower(searchTerm))
 	if searchLower == "" {
 		return -1, models.StopInfo{}
 	}
 
-	// First try exact match
 	for i, stop := range stops {
 		if strings.TrimSpace(strings.ToLower(stop.Name)) == searchLower {
 			return i, stop
 		}
 	}
 
-	// Then try if the search term contains the stop name or vice versa
 	for i, stop := range stops {
 		if FuzzyMatch(stop.Name, searchLower) {
 			return i, stop
@@ -448,7 +621,6 @@ func MatchStopInRoute(stops []models.StopInfo, searchTerm string) (int, models.S
 }
 
 // CalculateSegmentPrice computes a proportional price for a segment of a route.
-// It takes the total route price, total distance, and the pickup/dropoff distances.
 func CalculateSegmentPrice(totalPrice, totalDistM, pickupDistM, dropoffDistM float64) float64 {
 	if totalDistM <= 0 {
 		return totalPrice
@@ -456,6 +628,5 @@ func CalculateSegmentPrice(totalPrice, totalDistM, pickupDistM, dropoffDistM flo
 	segmentDist := math.Abs(dropoffDistM - pickupDistM)
 	ratio := segmentDist / totalDistM
 	price := totalPrice * ratio
-	// Round to nearest 5 or 10 for convenience
 	return math.Round(price/5) * 5
 }

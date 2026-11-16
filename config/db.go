@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,8 +23,13 @@ import (
 )
 
 const (
-	defaultDevMongoURI = "mongodb://localhost:27017/"
-	defaultDBName      = "Raahi"
+	defaultDevMongoURI      = "mongodb://localhost:27017/"
+	defaultDBName           = "Raahi"
+	defaultMongoMaxPoolSize = uint64(20)
+	minMongoMaxPoolSize     = uint64(4)
+	maxMongoMaxPoolSize     = uint64(100)
+	defaultMongoMinPoolSize = uint64(2)
+	minMongoMinPoolSize     = uint64(1)
 )
 
 var DB *mongo.Client
@@ -149,6 +155,55 @@ func IsLocalhostMongoURI(uri string) bool {
 	return false
 }
 
+func parseClampedPoolSize(raw string, defaultVal, minVal, maxVal uint64, name string) uint64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal
+	}
+	parsed, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		log.Printf("⚠️ Invalid %s=%q; using default %d", name, trimmed, defaultVal)
+		return defaultVal
+	}
+	if parsed < int64(minVal) {
+		return minVal
+	}
+	if uint64(parsed) > maxVal {
+		return maxVal
+	}
+	return uint64(parsed)
+}
+
+// ResolveMongoPoolSizes parses and clamps MONGO_MAX_POOL_SIZE ([4..100], default 20)
+// and MONGO_MIN_POOL_SIZE ([1..maxPool], default 2).
+func ResolveMongoPoolSizes(maxRaw, minRaw string) (uint64, uint64) {
+	maxPool := parseClampedPoolSize(maxRaw, defaultMongoMaxPoolSize, minMongoMaxPoolSize, maxMongoMaxPoolSize, "MONGO_MAX_POOL_SIZE")
+	minPool := parseClampedPoolSize(minRaw, defaultMongoMinPoolSize, minMongoMinPoolSize, maxPool, "MONGO_MIN_POOL_SIZE")
+	return maxPool, minPool
+}
+
+func secondaryCollectionOptions() *options.CollectionOptions {
+	return options.Collection().SetReadPreference(readpref.SecondaryPreferred())
+}
+
+// SecondaryCollection returns the named collection configured with SecondaryPreferred
+// read preference for non-transactional read-heavy catalogs and analytics.
+func SecondaryCollection(name string) *mongo.Collection {
+	if Database == nil {
+		return nil
+	}
+	return Database.Collection(name, secondaryCollectionOptions())
+}
+
+// GetGeoCacheCollection returns the shared geo_cache collection for cross-instance
+// geocoding/routing L2 caching, or nil if Database has not been initialized.
+func GetGeoCacheCollection() *mongo.Collection {
+	if Database == nil {
+		return nil
+	}
+	return Database.Collection("geo_cache")
+}
+
 // BuildMongoClientOptions validates the MongoDB connection URI for the current
 // environment and builds durable, replica-set-safe ClientOptions.
 //
@@ -185,6 +240,11 @@ func BuildMongoClientOptions(rawURI, appEnv string) (*options.ClientOptions, err
 		}
 	}
 
+	maxPoolSize, minPoolSize := ResolveMongoPoolSizes(
+		os.Getenv("MONGO_MAX_POOL_SIZE"),
+		os.Getenv("MONGO_MIN_POOL_SIZE"),
+	)
+
 	// Enforce durable replica-set-safe options AFTER ApplyURI so weak query string
 	// defaults cannot downgrade write durability or read consistency.
 	clientOptions.
@@ -195,8 +255,11 @@ func BuildMongoClientOptions(rawURI, appEnv string) (*options.ClientOptions, err
 		SetRetryReads(true).
 		SetConnectTimeout(10 * time.Second).
 		SetServerSelectionTimeout(10 * time.Second).
-		SetMaxPoolSize(10).
-		SetMinPoolSize(2)
+		SetSocketTimeout(20 * time.Second).
+		SetMaxConnIdleTime(3 * time.Minute).
+		SetMaxConnecting(4).
+		SetMaxPoolSize(maxPoolSize).
+		SetMinPoolSize(minPoolSize)
 
 	if isProd {
 		clientOptions.SetReadConcern(readconcern.Majority())
@@ -497,7 +560,14 @@ func ConnectDB() {
 		}
 		log.Printf("⚠️ MongoDB ping warning (dev mode — container will remain running): %v", pingErr)
 	} else {
-		log.Printf("✅ MongoDB connected successfully (hosts=%v, writeConcern=majority+journal, retryWrites=true)", clientOptions.Hosts)
+		var maxPool, minPool uint64
+		if clientOptions.MaxPoolSize != nil {
+			maxPool = *clientOptions.MaxPoolSize
+		}
+		if clientOptions.MinPoolSize != nil {
+			minPool = *clientOptions.MinPoolSize
+		}
+		log.Printf("✅ MongoDB connected successfully (hosts=%v, maxPoolSize=%d, minPoolSize=%d, writeConcern=majority+journal, retryWrites=true)", clientOptions.Hosts, maxPool, minPool)
 	}
 
 	DB = client
@@ -525,7 +595,7 @@ func ensureCollectionIndexes(ctx context.Context, collectionName string, models 
 }
 
 // CollectionIndexSpecs returns the declarative index specifications for all collections.
-// IMPORTANT: Only ephemeral collections (like `notifications`) may configure TTL expiration
+// IMPORTANT: Only ephemeral collections (`notifications`, `geo_cache`) may configure TTL expiration
 // (`ExpireAfterSeconds`). Persistent business data (`users`, `rides`, `bookings`, `chats`,
 // `reviews`, `recent_routes`) must NEVER carry TTL indexes.
 func CollectionIndexSpecs() []CollectionIndexSpec {
@@ -551,6 +621,7 @@ func CollectionIndexSpecs() []CollectionIndexSpec {
 				{Keys: bson.D{{Key: "status", Value: 1}}},
 				{Keys: bson.D{{Key: "pickup", Value: 1}, {Key: "dropoff", Value: 1}}},
 				{Keys: bson.D{{Key: "createdAt", Value: -1}}},
+				{Keys: bson.D{{Key: "status", Value: 1}, {Key: "createdAt", Value: -1}}},
 				{Keys: bson.D{{Key: "status", Value: 1}, {Key: "date", Value: 1}}},
 				{Keys: bson.D{{Key: "driverId", Value: 1}, {Key: "createdAt", Value: -1}}},
 				{Keys: bson.D{{Key: "driverId", Value: 1}, {Key: "status", Value: 1}}},
@@ -571,6 +642,8 @@ func CollectionIndexSpecs() []CollectionIndexSpec {
 			Models: []mongo.IndexModel{
 				{Keys: bson.D{{Key: "rideId", Value: 1}}},
 				{Keys: bson.D{{Key: "passengerId", Value: 1}}},
+				{Keys: bson.D{{Key: "status", Value: 1}}},
+				{Keys: bson.D{{Key: "status", Value: 1}, {Key: "createdAt", Value: -1}}},
 				{Keys: bson.D{{Key: "type", Value: 1}, {Key: "status", Value: 1}}},
 				{Keys: bson.D{{Key: "createdAt", Value: -1}}},
 				{Keys: bson.D{{Key: "rideId", Value: 1}, {Key: "status", Value: 1}}},
@@ -611,13 +684,14 @@ func CollectionIndexSpecs() []CollectionIndexSpec {
 			},
 		},
 		{
-			// Reviews: One review per passenger per ride + driver review feed (NO TTL)
+			// Reviews: One review per passenger per ride, passenger lookup, + driver review feed (NO TTL)
 			Collection: "reviews",
 			Models: []mongo.IndexModel{
 				{
 					Keys:    bson.D{{Key: "rideId", Value: 1}, {Key: "passengerId", Value: 1}},
 					Options: options.Index().SetUnique(true),
 				},
+				{Keys: bson.D{{Key: "passengerId", Value: 1}}},
 				{Keys: bson.D{{Key: "driverId", Value: 1}, {Key: "createdAt", Value: -1}}},
 			},
 		},
@@ -626,6 +700,20 @@ func CollectionIndexSpecs() []CollectionIndexSpec {
 			Collection: "recent_routes",
 			Models: []mongo.IndexModel{
 				{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "createdAt", Value: -1}}},
+			},
+		},
+		{
+			// Geo cache: Shared cross-instance geocoding/routing cache with immediate expiresAt TTL
+			Collection: "geo_cache",
+			Models: []mongo.IndexModel{
+				{
+					Keys:    bson.D{{Key: "key", Value: 1}},
+					Options: options.Index().SetUnique(true),
+				},
+				{
+					Keys:    bson.D{{Key: "expiresAt", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(0),
+				},
 			},
 		},
 	}

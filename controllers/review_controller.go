@@ -57,7 +57,11 @@ func SubmitReview(c *gin.Context) {
 
 	// Verify the ride exists and is completed
 	var ride models.Ride
-	if err := config.Database.Collection("rides").FindOne(ctx, bson.M{"_id": rideId}).Decode(&ride); err != nil {
+	if err := config.Database.Collection("rides").FindOne(
+		ctx,
+		bson.M{"_id": rideId},
+		options.FindOne().SetProjection(bson.M{"driverId": 1, "status": 1, "driverName": 1, "pickup": 1, "dropoff": 1}),
+	).Decode(&ride); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
 			return
@@ -80,7 +84,7 @@ func SubmitReview(c *gin.Context) {
 		"rideId":      rideId,
 		"passengerId": passengerID,
 		"status":      bson.M{"$in": []string{string(models.BookingStatusAccepted), string(models.BookingStatusCompleted)}},
-	}).Decode(&booking); err != nil {
+	}, options.FindOne().SetProjection(bson.M{"_id": 1})).Decode(&booking); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "You can only review rides you were part of"})
 			return
@@ -107,7 +111,11 @@ func SubmitReview(c *gin.Context) {
 	var passenger struct {
 		Name string `bson:"name"`
 	}
-	if err := config.Database.Collection("users").FindOne(ctx, bson.M{"_id": passengerID}).Decode(&passenger); err != nil {
+	if err := config.Database.Collection("users").FindOne(
+		ctx,
+		bson.M{"_id": passengerID},
+		options.FindOne().SetProjection(bson.M{"name": 1}),
+	).Decode(&passenger); err != nil {
 		if !errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to load reviewer profile"})
 			return
@@ -280,7 +288,11 @@ func CheckCanReview(c *gin.Context) {
 
 	// Check if passenger was part of this ride
 	var ride models.Ride
-	if err := config.Database.Collection("rides").FindOne(ctx, bson.M{"_id": rideId}).Decode(&ride); err != nil {
+	if err := config.Database.Collection("rides").FindOne(
+		ctx,
+		bson.M{"_id": rideId},
+		options.FindOne().SetProjection(bson.M{"driverId": 1, "status": 1, "driverName": 1}),
+	).Decode(&ride); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusOK, gin.H{"canReview": false, "reason": "ride_not_found"})
 			return
@@ -302,7 +314,7 @@ func CheckCanReview(c *gin.Context) {
 		"rideId":      rideId,
 		"passengerId": passengerID,
 		"status":      bson.M{"$in": []string{string(models.BookingStatusAccepted), string(models.BookingStatusCompleted)}},
-	}).Decode(&booking); err != nil {
+	}, options.FindOne().SetProjection(bson.M{"_id": 1})).Decode(&booking); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusOK, gin.H{"canReview": false, "reason": "no_booking"})
 			return

@@ -213,26 +213,24 @@ func CreateNotification(userId primitive.ObjectID, title, message, notifType, re
 		return err
 	}
 
-	// Fetch user's FCM tokens and send push notification to all user devices (fire-and-forget)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[NOTIF_PANIC] recovered in CreateNotification push goroutine: %v", r)
-			}
-		}()
-
+	// Fetch user's FCM tokens and send push notification to all user devices (bounded pool)
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
 		usersCol := getNotificationUsersCollection()
 		if usersCol == nil {
 			return
 		}
-		tokenCtx, tokenCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		tokenCtx, tokenCancel := context.WithTimeout(bgCtx, 5*time.Second)
 		defer tokenCancel()
 
 		var user struct {
 			FCMToken  string   `bson:"fcm_token"`
 			FCMTokens []string `bson:"fcm_tokens"`
 		}
-		if e := usersCol.FindOne(tokenCtx, bson.M{"_id": userId}).Decode(&user); e != nil {
+		if e := usersCol.FindOne(
+			tokenCtx,
+			bson.M{"_id": userId},
+			options.FindOne().SetProjection(bson.M{"fcm_token": 1, "fcm_tokens": 1}),
+		).Decode(&user); e != nil {
 			if !errors.Is(e, mongo.ErrNoDocuments) {
 				log.Printf("[NOTIF_WARN] failed to load FCM tokens for user %s: %v", userId.Hex(), e)
 			}
@@ -245,7 +243,7 @@ func CreateNotification(userId primitive.ObjectID, title, message, notifType, re
 				log.Printf("[NOTIF_WARN] FCM delivery error for user %s: %v", userId.Hex(), pushErr)
 			}
 		}
-	}()
+	})
 
 	return nil
 }
@@ -479,18 +477,13 @@ func notifyAdminsSync(ctx context.Context, input AdminNotificationInput, deps ad
 }
 
 // NotifyAdminsAsync persists DB notifications and sends FCM pushes to all admin users
-// in a non-blocking background goroutine so caller HTTP requests never slow down or fail.
+// via the bounded background worker pool so caller HTTP requests never slow down or fail.
 func NotifyAdminsAsync(input AdminNotificationInput) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[NOTIF_PANIC] recovered in NotifyAdminsAsync (%s): %v", input.Type, r)
-			}
-		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		ctx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 		defer cancel()
 		notifyAdminsSync(ctx, input, defaultAdminNotifyDeps())
-	}()
+	})
 }
 
 // NotifyAdminsWithData sends a rich notification to all users with the "admin" role via DB + FCM push.
@@ -790,7 +783,11 @@ func TestPushNotification(c *gin.Context) {
 		FCMToken  string   `bson:"fcm_token"`
 		FCMTokens []string `bson:"fcm_tokens"`
 	}
-	err := usersCol.FindOne(tokenCtx, bson.M{"_id": userId}).Decode(&user)
+	err := usersCol.FindOne(
+		tokenCtx,
+		bson.M{"_id": userId},
+		options.FindOne().SetProjection(bson.M{"role": 1, "fcm_token": 1, "fcm_tokens": 1}),
+	).Decode(&user)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})

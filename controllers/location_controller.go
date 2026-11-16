@@ -1,15 +1,11 @@
 package controllers
 
 import (
-	"encoding/json"
-	"fmt"
 	"log"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"raahi-backend/utils"
 
@@ -35,7 +31,7 @@ func GetNearbyLandmarks(c *gin.Context) {
 		return
 	}
 
-	landmarks, err := utils.GetNearbyLandmarks(lat, lon)
+	landmarks, err := utils.GetNearbyLandmarksContext(c.Request.Context(), lat, lon)
 	if err != nil {
 		log.Printf("❌ Failed to fetch landmarks from Overpass: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch nearby landmarks"})
@@ -50,7 +46,7 @@ func GetNearbyLandmarks(c *gin.Context) {
 }
 
 func SearchLocations(c *gin.Context) {
-	query := c.Query("q")
+	query := strings.TrimSpace(c.Query("q"))
 	if query == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Query parameter 'q' is required"})
 		return
@@ -62,47 +58,14 @@ func SearchLocations(c *gin.Context) {
 		return
 	}
 
-	// SECURITY: Use url.QueryEscape to prevent URL injection
-	searchURL := "https://nominatim.openstreetmap.org/search?format=json&limit=8&q=" + url.QueryEscape(query)
-
-	req, _ := http.NewRequest("GET", searchURL, nil)
-	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
-
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
+	results, err := utils.SearchLocationsContext(c.Request.Context(), query)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Geocoding service unavailable"})
 		return
 	}
-	defer resp.Body.Close()
 
-	var results []map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse geocoding results"})
-		return
+	if results == nil {
+		results = []map[string]interface{}{}
 	}
-
-	// Cache geography coordinate results to prevent subsequent slow Nominatim api duplicate queries
-	for _, res := range results {
-		latStr, okLat := res["lat"].(string)
-		lonStr, okLon := res["lon"].(string)
-		displayStr, okDisp := res["display_name"].(string)
-		if okLat && okLon && okDisp {
-			var lat, lon float64
-			if _, errLat := fmt.Sscanf(latStr, "%f", &lat); errLat == nil {
-				if _, errLon := fmt.Sscanf(lonStr, "%f", &lon); errLon == nil {
-					// Cache full display name
-					utils.CacheGeocode(displayStr, lat, lon)
-
-					// Cache first element of display name (e.g. "Haldwani")
-					parts := strings.Split(displayStr, ",")
-					if len(parts) > 0 {
-						utils.CacheGeocode(parts[0], lat, lon)
-					}
-				}
-			}
-		}
-	}
-
 	c.JSON(http.StatusOK, results)
 }

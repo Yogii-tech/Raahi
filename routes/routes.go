@@ -1,15 +1,37 @@
 package routes
 
 import (
+	"context"
+	"net/http"
 	"time"
 
+	"raahi-backend/config"
 	"raahi-backend/controllers"
 	"raahi-backend/middleware"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func RegisterRoutes(r *gin.Engine) {
+	// Fast unauthenticated health & readiness probes for Cloud Run / load balancers
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	r.GET("/ready", func(c *gin.Context) {
+		if config.Database == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "error": "database not initialized"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if err := config.Database.RunCommand(ctx, bson.D{{Key: "ping", Value: 1}}).Err(); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "error": "database unreachable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+
 	api := r.Group("/api")
 
 	auth := api.Group("/auth")
@@ -21,9 +43,8 @@ func RegisterRoutes(r *gin.Engine) {
 		auth.POST("/promote-admin", middleware.AuthMiddleware(), controllers.PromoteAdmin)
 	}
 
-
 	rides := api.Group("/rides")
-	rides.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute))
+	rides.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "rides"))
 	{
 		// Static routes MUST come before wildcard /:rideId to avoid shadowing
 		rides.POST("/create", controllers.CreateRide)
@@ -44,7 +65,7 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	notifs := api.Group("/notifications")
-	notifs.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute))
+	notifs.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "notifications"))
 	{
 		notifs.GET("/", controllers.GetMyNotifications)
 		notifs.GET("/unread-count", controllers.GetUnreadNotificationCount)
@@ -55,7 +76,7 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	user := api.Group("/user")
-	user.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute))
+	user.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "user"))
 	{
 		user.GET("/profile", controllers.GetProfile)
 		user.PUT("/profile", controllers.UpdateProfile)
@@ -67,17 +88,17 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	location := api.Group("/location")
-	location.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute))
+	location.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute, "location"))
 	{
 		location.GET("/landmarks", controllers.GetNearbyLandmarks)
 		location.GET("/search", controllers.SearchLocations)
 	}
 
 	// A driver registration needs 4-5 documents; allow retries/re-picks without hitting the limit.
-	api.POST("/upload", middleware.AuthMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute), controllers.UploadFile)
+	api.POST("/upload", middleware.AuthMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute, "upload"), controllers.UploadFile)
 
 	chat := api.Group("/chat")
-	chat.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute))
+	chat.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "chat"))
 	{
 		chat.GET("/:bookingId", controllers.GetMessages)
 		chat.POST("/:bookingId", controllers.SendMessage)
@@ -86,7 +107,7 @@ func RegisterRoutes(r *gin.Engine) {
 
 	reviews := api.Group("/reviews")
 	// Higher group limit so GET /can-review checks don't exhaust the quota before the POST fires
-	reviews.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute))
+	reviews.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "reviews"))
 	{
 		// Tighter per-user limit on submit to prevent spam (5 submissions per minute).
 		// Uses a distinct label so GET /can-review calls don't burn the POST budget.
@@ -96,7 +117,7 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	admin := api.Group("/admin")
-	admin.Use(middleware.AuthMiddleware(), middleware.AdminOnlyMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute))
+	admin.Use(middleware.AuthMiddleware(), middleware.AdminOnlyMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute, "admin"))
 	{
 		admin.GET("/stats", controllers.AdminStats)
 		admin.GET("/bookings", controllers.AdminBookings)

@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"raahi-backend/config"
+	"raahi-backend/middleware"
 	"raahi-backend/models"
 	"raahi-backend/utils"
 
@@ -26,8 +26,7 @@ import (
 
 var (
 	userCollection *mongo.Collection
-	authRateMu     sync.Mutex
-	authRateStore  = make(map[string][]time.Time)
+	authRateStore  = middleware.NewShardedRateStore(1024)
 )
 
 const authRateMaxWindow = 15 * time.Minute
@@ -44,51 +43,14 @@ func init() {
 
 // cleanupAuthRateStore evicts expired timestamps and deletes empty buckets from authRateStore.
 func cleanupAuthRateStore(cutoff time.Time) {
-	authRateMu.Lock()
-	defer authRateMu.Unlock()
-
-	for k, entries := range authRateStore {
-		var active []time.Time
-		for _, t := range entries {
-			if t.After(cutoff) {
-				active = append(active, t)
-			}
-		}
-		if len(active) == 0 {
-			delete(authRateStore, k)
-		} else {
-			authRateStore[k] = active
-		}
-	}
+	now := cutoff.Add(authRateMaxWindow)
+	authRateStore.Cleanup(now, authRateMaxWindow)
 }
 
-// checkAuthActionRateLimit enforces an in-controller sliding-window rate limit
+// checkAuthActionRateLimit enforces a sharded sliding-window rate limit
 // for sensitive auth actions (e.g. PromoteAdmin, RefreshToken).
 func checkAuthActionRateLimit(key string, maxAttempts int, window time.Duration) bool {
-	now := time.Now()
-	cutoff := now.Add(-window)
-
-	authRateMu.Lock()
-	defer authRateMu.Unlock()
-
-	entries := authRateStore[key]
-	var active []time.Time
-	for _, t := range entries {
-		if t.After(cutoff) {
-			active = append(active, t)
-		}
-	}
-	if len(active) >= maxAttempts {
-		if len(active) == 0 {
-			delete(authRateStore, key)
-		} else {
-			authRateStore[key] = active
-		}
-		return false
-	}
-	active = append(active, now)
-	authRateStore[key] = active
-	return true
+	return authRateStore.Allow(key, maxAttempts, window, time.Now())
 }
 
 func InitializeAuthCollection() {
@@ -570,6 +532,7 @@ func PromoteAdmin(c *gin.Context) {
 		c.JSON(res.StatusCode, gin.H{"error": res.ErrorMsg})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":       "Successfully promoted to admin",
@@ -580,8 +543,10 @@ func PromoteAdmin(c *gin.Context) {
 }
 
 func RefreshToken(c *gin.Context) {
-	// SECURITY: Rate-limit refresh token requests (max 30 per minute per IP)
-	if !checkAuthActionRateLimit("refresh:"+c.ClientIP(), 30, 1*time.Minute) {
+	clientIP := c.ClientIP()
+	// Generous shared-CGNAT IP ceiling prevents unauthenticated flooding while avoiding
+	// false throttling across distinct users sharing mobile carrier NAT IPs.
+	if !checkAuthActionRateLimit("refresh_ip:"+clientIP, 300, 1*time.Minute) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
 		return
 	}
@@ -607,24 +572,44 @@ func RefreshToken(c *gin.Context) {
 	}
 
 	if tokenStr == "" {
+		if !checkAuthActionRateLimit("refresh_invalid:"+clientIP, 20, 1*time.Minute) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Refresh token is required"})
 		return
 	}
 
 	userId, tokenVersion, err := utils.ValidateRefreshToken(tokenStr)
 	if err != nil {
+		if !checkAuthActionRateLimit("refresh_invalid:"+clientIP, 20, 1*time.Minute) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired refresh token"})
+		return
+	}
+
+	// Enforce strict per-user limit (30/min) after signature validation so CGNAT peers stay isolated
+	if !checkAuthActionRateLimit("refresh_user:"+userId.Hex(), 30, 1*time.Minute) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
 		return
 	}
 
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	usersCol := getAuthUsersCollection()
+	if usersCol == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		return
+	}
+
 	var user struct {
 		ID           primitive.ObjectID `bson:"_id"`
 		TokenVersion int                `bson:"token_version"`
 	}
-	err = userCollection.FindOne(dbCtx, bson.M{"_id": userId}).Decode(&user)
+	err = usersCol.FindOne(dbCtx, bson.M{"_id": userId}, options.FindOne().SetProjection(bson.M{"token_version": 1})).Decode(&user)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Session revoked or user not found"})

@@ -85,6 +85,9 @@ jobs:
         GCS_REPLICA_BUCKET_NAME: ${{ secrets.GCS_REPLICA_BUCKET_NAME || 'raahi-documents-replica-137804375265' }}
         # Optional: set to "true" to fail uploads if replication to GCS_REPLICA_BUCKET_NAME fails after retries
         GCS_REQUIRE_REPLICA: ${{ secrets.GCS_REQUIRE_REPLICA }}
+        MONGO_MAX_POOL_SIZE: ${{ vars.MONGO_MAX_POOL_SIZE || secrets.MONGO_MAX_POOL_SIZE }}
+        MONGO_MIN_POOL_SIZE: ${{ vars.MONGO_MIN_POOL_SIZE || secrets.MONGO_MIN_POOL_SIZE }}
+        TRUSTED_PROXIES: ${{ vars.TRUSTED_PROXIES || secrets.TRUSTED_PROXIES }}
       run: |-
         python3 -c '
         import json, os, sys
@@ -114,8 +117,19 @@ jobs:
             "GCS_BUCKET_NAME",
             "GCS_REPLICA_BUCKET_NAME",
             "GCS_REQUIRE_REPLICA",
+            "MONGO_MAX_POOL_SIZE",
+            "MONGO_MIN_POOL_SIZE",
+            "TRUSTED_PROXIES",
         ]
-        trim_keys = {"APP_ENV", "GCS_BUCKET_NAME", "GCS_REPLICA_BUCKET_NAME", "GCS_REQUIRE_REPLICA"}
+        trim_keys = {
+            "APP_ENV",
+            "GCS_BUCKET_NAME",
+            "GCS_REPLICA_BUCKET_NAME",
+            "GCS_REQUIRE_REPLICA",
+            "MONGO_MAX_POOL_SIZE",
+            "MONGO_MIN_POOL_SIZE",
+            "TRUSTED_PROXIES",
+        }
 
         # Preserve any existing non-secret Cloud Run env vars (e.g. WEB_APP_URL) because
         # `gcloud run deploy --env-vars-file` replaces all plain service env vars.
@@ -179,5 +193,12 @@ jobs:
           --region asia-south2 \
           --platform managed \
           --allow-unauthenticated \
+          --concurrency=${{ vars.CLOUD_RUN_CONCURRENCY || '40' }} \
+          --cpu=${{ vars.CLOUD_RUN_CPU || '1' }} \
+          --memory=${{ vars.CLOUD_RUN_MEMORY || '1Gi' }} \
+          --min-instances=${{ vars.CLOUD_RUN_MIN_INSTANCES || '1' }} \
+          --max-instances=${{ vars.CLOUD_RUN_MAX_INSTANCES || '25' }} \
+          --timeout=60 \
+          --cpu-boost \
           --env-vars-file env.json
 

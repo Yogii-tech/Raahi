@@ -5,8 +5,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
@@ -81,6 +84,9 @@ func TestBuildMongoClientOptions_ProductionGuards(t *testing.T) {
 }
 
 func TestBuildMongoClientOptions_EnforcesReplicaDurability(t *testing.T) {
+	t.Setenv("MONGO_MAX_POOL_SIZE", "")
+	t.Setenv("MONGO_MIN_POOL_SIZE", "")
+
 	// Even if the URI sets weaker query params (w=1, journal=false, retryWrites=false),
 	// BuildMongoClientOptions must override them with durable majority+journal settings.
 	prodURI := "mongodb://user:pass@node1.db.internal:27017,node2.db.internal:27017,node3.db.internal:27017/Raahi?replicaSet=rs0&w=1&journal=false&retryWrites=false&retryReads=false"
@@ -111,12 +117,100 @@ func TestBuildMongoClientOptions_EnforcesReplicaDurability(t *testing.T) {
 		if opts.ReadConcern == nil || opts.ReadConcern.Level != readconcern.Majority().Level {
 			t.Errorf("env=%q ReadConcern = %+v, want majority", env, opts.ReadConcern)
 		}
-		if opts.MaxPoolSize == nil || *opts.MaxPoolSize != 10 {
-			t.Errorf("env=%q MaxPoolSize = %v, want 10", env, opts.MaxPoolSize)
+		if opts.MaxPoolSize == nil || *opts.MaxPoolSize != 20 {
+			t.Errorf("env=%q MaxPoolSize = %v, want 20", env, opts.MaxPoolSize)
 		}
 		if opts.MinPoolSize == nil || *opts.MinPoolSize != 2 {
 			t.Errorf("env=%q MinPoolSize = %v, want 2", env, opts.MinPoolSize)
 		}
+		if opts.MaxConnIdleTime == nil || *opts.MaxConnIdleTime != 3*time.Minute {
+			t.Errorf("env=%q MaxConnIdleTime = %v, want 3m", env, opts.MaxConnIdleTime)
+		}
+		if opts.MaxConnecting == nil || *opts.MaxConnecting != 4 {
+			t.Errorf("env=%q MaxConnecting = %v, want 4", env, opts.MaxConnecting)
+		}
+		if opts.SocketTimeout == nil || *opts.SocketTimeout != 20*time.Second {
+			t.Errorf("env=%q SocketTimeout = %v, want 20s", env, opts.SocketTimeout)
+		}
+	}
+}
+
+func TestResolveMongoPoolSizes_EnvAndClamping(t *testing.T) {
+	cases := []struct {
+		name    string
+		maxEnv  string
+		minEnv  string
+		wantMax uint64
+		wantMin uint64
+	}{
+		{"defaults", "", "", 20, 2},
+		{"valid custom", "35", "5", 35, 5},
+		{"clamp max below lower bound", "1", "", 4, 2},
+		{"clamp max zero", "0", "", 4, 2},
+		{"clamp max above upper bound", "250", "15", 100, 15},
+		{"clamp min below 1", "20", "0", 20, 1},
+		{"clamp min above maxPool", "8", "30", 8, 8},
+		{"invalid strings fall back to defaults", "abc", "xyz", 20, 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MONGO_MAX_POOL_SIZE", tc.maxEnv)
+			t.Setenv("MONGO_MIN_POOL_SIZE", tc.minEnv)
+
+			opts, err := BuildMongoClientOptions("mongodb://user:pass@node1.db.internal:27017/Raahi?replicaSet=rs0", "production")
+			if err != nil {
+				t.Fatalf("BuildMongoClientOptions failed: %v", err)
+			}
+			if *opts.MaxPoolSize != tc.wantMax || *opts.MinPoolSize != tc.wantMin {
+				t.Errorf("got (max=%d, min=%d), want (max=%d, min=%d)", *opts.MaxPoolSize, *opts.MinPoolSize, tc.wantMax, tc.wantMin)
+			}
+		})
+	}
+}
+
+func TestCollectionAccessors_NilAndReadPreferences(t *testing.T) {
+	origDB := Database
+	t.Cleanup(func() { Database = origDB })
+
+	Database = nil
+	if got := SecondaryCollection("rides"); got != nil {
+		t.Errorf("SecondaryCollection with nil Database = %v, want nil", got)
+	}
+	if got := GetGeoCacheCollection(); got != nil {
+		t.Errorf("GetGeoCacheCollection with nil Database = %v, want nil", got)
+	}
+
+	client, err := mongo.Connect(context.Background(), options.Client().ApplyURI("mongodb://localhost:27017"))
+	if err != nil {
+		t.Fatalf("mongo.Connect failed: %v", err)
+	}
+	defer func() { _ = client.Disconnect(context.Background()) }()
+
+	Database = client.Database("Raahi")
+
+	secOpts := secondaryCollectionOptions()
+	if secOpts.ReadPreference == nil || secOpts.ReadPreference.Mode() != readpref.SecondaryPreferredMode {
+		t.Errorf("secondaryCollectionOptions ReadPreference = %v, want SecondaryPreferredMode", secOpts.ReadPreference)
+	}
+
+	sec := SecondaryCollection("rides")
+	if sec == nil {
+		t.Fatal("SecondaryCollection returned nil when Database is non-nil")
+	}
+	if sec.Name() != "rides" {
+		t.Errorf("SecondaryCollection name = %q, want \"rides\"", sec.Name())
+	}
+	if sec.Database() == nil || sec.Database().Name() != "Raahi" {
+		t.Errorf("SecondaryCollection database = %v, want Raahi", sec.Database())
+	}
+
+	geo := GetGeoCacheCollection()
+	if geo == nil {
+		t.Fatal("GetGeoCacheCollection returned nil when Database is non-nil")
+	}
+	if geo.Name() != "geo_cache" {
+		t.Errorf("GetGeoCacheCollection name = %q, want \"geo_cache\"", geo.Name())
 	}
 }
 
@@ -301,21 +395,43 @@ func TestInspectTopology_HelloAndIsMasterFallback(t *testing.T) {
 	})
 }
 
+func hasIndexKeys(models []mongo.IndexModel, want ...bson.E) bool {
+	for _, m := range models {
+		keys, ok := m.Keys.(bson.D)
+		if !ok || len(keys) != len(want) {
+			continue
+		}
+		match := true
+		for i := range want {
+			if keys[i].Key != want[i].Key || keys[i].Value != want[i].Value {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCollectionIndexSpecs_NoAccidentalTTLOnPersistentCollections(t *testing.T) {
 	specs := CollectionIndexSpecs()
 	if len(specs) == 0 {
 		t.Fatal("expected non-empty CollectionIndexSpecs")
 	}
 
-	seenCollections := make(map[string]bool)
+	seenCollections := make(map[string][]mongo.IndexModel)
 	notifHas30DayTTL := false
+	geoHasZeroTTL := false
+	geoHasUniqueKey := false
 	usersHasUniquePhone := false
 
 	for _, spec := range specs {
-		seenCollections[spec.Collection] = true
+		seenCollections[spec.Collection] = spec.Models
 		for _, idx := range spec.Models {
 			hasTTL := idx.Options != nil && idx.Options.ExpireAfterSeconds != nil
-			if spec.Collection != "notifications" && hasTTL {
+			if spec.Collection != "notifications" && spec.Collection != "geo_cache" && hasTTL {
 				t.Errorf("collection %q must NOT have a TTL index (ExpireAfterSeconds=%d)",
 					spec.Collection, *idx.Options.ExpireAfterSeconds)
 			}
@@ -326,6 +442,18 @@ func TestCollectionIndexSpecs_NoAccidentalTTLOnPersistentCollections(t *testing.
 					t.Errorf("notifications TTL = %d, want 30 days (%d)", *idx.Options.ExpireAfterSeconds, 30*24*3600)
 				}
 			}
+			if spec.Collection == "geo_cache" {
+				if hasTTL {
+					if keys, ok := idx.Keys.(bson.D); ok && len(keys) == 1 && keys[0].Key == "expiresAt" && *idx.Options.ExpireAfterSeconds == 0 {
+						geoHasZeroTTL = true
+					}
+				}
+				if idx.Options != nil && idx.Options.Unique != nil && *idx.Options.Unique {
+					if keys, ok := idx.Keys.(bson.D); ok && len(keys) == 1 && keys[0].Key == "key" {
+						geoHasUniqueKey = true
+					}
+				}
+			}
 			if spec.Collection == "users" && idx.Options != nil && idx.Options.Unique != nil && *idx.Options.Unique {
 				if keys, ok := idx.Keys.(bson.D); ok && len(keys) == 1 && keys[0].Key == "phone_number" {
 					usersHasUniquePhone = true
@@ -334,15 +462,31 @@ func TestCollectionIndexSpecs_NoAccidentalTTLOnPersistentCollections(t *testing.
 		}
 	}
 
-	for _, required := range []string{"users", "rides", "bookings", "chats", "notifications", "reviews", "recent_routes"} {
-		if !seenCollections[required] {
+	for _, required := range []string{"users", "rides", "bookings", "chats", "notifications", "reviews", "recent_routes", "geo_cache"} {
+		if _, ok := seenCollections[required]; !ok {
 			t.Errorf("missing index specs for collection %q", required)
 		}
 	}
 	if !notifHas30DayTTL {
 		t.Errorf("expected notifications collection to retain its 30-day TTL index")
 	}
+	if !geoHasZeroTTL || !geoHasUniqueKey {
+		t.Errorf("expected geo_cache collection to have unique {key:1} (got %v) and 0s TTL {expiresAt:1} (got %v)", geoHasUniqueKey, geoHasZeroTTL)
+	}
 	if !usersHasUniquePhone {
 		t.Errorf("expected users collection to retain unique phone_number index")
+	}
+
+	if !hasIndexKeys(seenCollections["rides"], bson.E{Key: "status", Value: 1}, bson.E{Key: "createdAt", Value: -1}) {
+		t.Errorf("expected rides index {status: 1, createdAt: -1}")
+	}
+	if !hasIndexKeys(seenCollections["bookings"], bson.E{Key: "status", Value: 1}) {
+		t.Errorf("expected bookings index {status: 1}")
+	}
+	if !hasIndexKeys(seenCollections["bookings"], bson.E{Key: "status", Value: 1}, bson.E{Key: "createdAt", Value: -1}) {
+		t.Errorf("expected bookings index {status: 1, createdAt: -1}")
+	}
+	if !hasIndexKeys(seenCollections["reviews"], bson.E{Key: "passengerId", Value: 1}) {
+		t.Errorf("expected reviews index {passengerId: 1}")
 	}
 }

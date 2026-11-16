@@ -10,132 +10,148 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"raahi-backend/config"
+	"raahi-backend/middleware"
 	"raahi-backend/models"
+	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
-// AdminStats returns aggregated dashboard KPIs computed from real collections.
-func AdminStats(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	defer cancel()
+const adminStatsCacheTTL = 15 * time.Second
 
-	var (
-		totalRides, availableRides, ongoingRides, completedRides, cancelledRides            int64
-		totalBookings, pendingBookings, acceptedBookings, rejectedBookings                  int64
-		completedBookings, cancelledBookings                                                int64
-		totalUsers, totalDrivers, totalPassengers                                           int64
-		totalParcels, pendingParcels, shippedParcels                                        int64
-	)
+var (
+	adminStatsMu        sync.RWMutex
+	adminStatsCached    gin.H
+	adminStatsExpiresAt time.Time
+	adminStatsFlight    singleflight.Group
+)
 
-	statSpecs := []struct {
-		collection string
-		filter     bson.M
-		dest       *int64
-	}{
-		{"rides", bson.M{}, &totalRides},
-		{"rides", bson.M{"status": string(models.RideStatusAvailable)}, &availableRides},
-		{"rides", bson.M{"status": string(models.RideStatusOngoing)}, &ongoingRides},
-		{"rides", bson.M{"status": string(models.RideStatusCompleted)}, &completedRides},
-		{"rides", bson.M{"status": string(models.RideStatusCancelled)}, &cancelledRides},
-		{"bookings", bson.M{}, &totalBookings},
-		{"bookings", bson.M{"status": string(models.BookingStatusPending)}, &pendingBookings},
-		{"bookings", bson.M{"status": string(models.BookingStatusAccepted)}, &acceptedBookings},
-		{"bookings", bson.M{"status": string(models.BookingStatusRejected)}, &rejectedBookings},
-		{"bookings", bson.M{"status": string(models.BookingStatusCompleted)}, &completedBookings},
-		{"bookings", bson.M{"status": string(models.BookingStatusCancelled)}, &cancelledBookings},
-		{"users", bson.M{}, &totalUsers},
-		{"users", bson.M{"role": "driver"}, &totalDrivers},
-		{"users", bson.M{"role": "passenger"}, &totalPassengers},
-		{"bookings", bson.M{"type": "parcel"}, &totalParcels},
-		{"bookings", bson.M{"type": "parcel", "status": "pending"}, &pendingParcels},
-		{"bookings", bson.M{"type": "parcel", "status": "accepted"}, &shippedParcels},
-	}
+func clearAdminStatsCache() {
+	adminStatsMu.Lock()
+	adminStatsCached = nil
+	adminStatsExpiresAt = time.Time{}
+	adminStatsMu.Unlock()
+}
 
-	for _, spec := range statSpecs {
-		val, err := countCollectionDocs(ctx, spec.collection, spec.filter)
-		if err != nil {
-			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to compute admin statistics"})
-			return
-		}
-		*spec.dest = val
-	}
+type adminFacetCountRow struct {
+	Count int64 `bson:"count"`
+}
 
-	// --- Routes (unique pickup-dropoff pairs from rides) ---
-	routePipeline := mongo.Pipeline{
-		{{Key: "$group", Value: bson.M{"_id": bson.M{"pickup": "$pickup", "dropoff": "$dropoff"}}}},
-		{{Key: "$count", Value: "count"}},
-	}
-	routeCursor, err := config.Database.Collection("rides").Aggregate(ctx, routePipeline)
-	if err != nil {
-		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to aggregate route statistics"})
-		return
-	}
-	routeCount := int64(0)
-	if routeCursor != nil {
-		defer routeCursor.Close(ctx)
-		var routeResult []bson.M
-		if allErr := routeCursor.All(ctx, &routeResult); allErr != nil {
-			c.JSON(config.DBErrorHTTPStatus(allErr), gin.H{"error": "Failed to decode route statistics"})
-			return
-		}
-		if err := routeCursor.Err(); err != nil {
-			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to read route statistics"})
-			return
-		}
-		if len(routeResult) > 0 {
-			if v, ok := routeResult[0]["count"].(int32); ok {
-				routeCount = int64(v)
-			} else if v64, ok := routeResult[0]["count"].(int64); ok {
-				routeCount = v64
-			}
-		}
-	}
+type adminFacetKeyCount struct {
+	ID    string `bson:"_id"`
+	Count int64  `bson:"count"`
+}
 
-	// --- Monthly ride trend for the past 6 months ---
-	now := time.Now()
+type adminMonthlyCount struct {
+	ID struct {
+		Year  int `bson:"year"`
+		Month int `bson:"month"`
+	} `bson:"_id"`
+	Count int64 `bson:"count"`
+}
+
+type ridesStatsFacetResult struct {
+	Total        []adminFacetCountRow `bson:"total"`
+	ByStatus     []adminFacetKeyCount `bson:"byStatus"`
+	UniqueRoutes []adminFacetCountRow `bson:"uniqueRoutes"`
+	MonthlyTrend []adminMonthlyCount  `bson:"monthlyTrend"`
+}
+
+type bookingsStatsFacetResult struct {
+	Total           []adminFacetCountRow `bson:"total"`
+	ByStatus        []adminFacetKeyCount `bson:"byStatus"`
+	ParcelsByStatus []adminFacetKeyCount `bson:"parcelsByStatus"`
+}
+
+type usersStatsFacetResult struct {
+	Total  []adminFacetCountRow `bson:"total"`
+	ByRole []adminFacetKeyCount `bson:"byRole"`
+}
+
+func buildMonthlyTrendRows(now time.Time, rows []adminMonthlyCount) []map[string]interface{} {
+	byYM := make(map[[2]int]int64, len(rows))
+	for _, r := range rows {
+		byYM[[2]int{r.ID.Year, r.ID.Month}] = r.Count
+	}
 	monthlyTrend := make([]map[string]interface{}, 6)
 	for i := 5; i >= 0; i-- {
 		monthStart := time.Date(now.Year(), now.Month()-time.Month(i), 1, 0, 0, 0, 0, time.UTC)
-		monthEnd := monthStart.AddDate(0, 1, 0).Add(-time.Nanosecond)
-
-		count, err := countCollectionDocs(ctx, "rides", bson.M{
-			"createdAt": bson.M{"$gte": monthStart, "$lte": monthEnd},
-		})
-		if err != nil {
-			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to compute monthly ride trend"})
-			return
-		}
-
+		count := byYM[[2]int{monthStart.Year(), int(monthStart.Month())}]
 		monthlyTrend[5-i] = map[string]interface{}{
 			"month": monthStart.Format("Jan"),
 			"count": count,
 			"rides": count,
 		}
 	}
+	return monthlyTrend
+}
 
-	c.JSON(http.StatusOK, gin.H{
+func firstFacetCount(rows []adminFacetCountRow) int64 {
+	if len(rows) == 0 {
+		return 0
+	}
+	return rows[0].Count
+}
+
+func assembleAdminStatsPayload(
+	now time.Time,
+	ridesFacet ridesStatsFacetResult,
+	bookingsFacet bookingsStatsFacetResult,
+	usersFacet usersStatsFacetResult,
+) gin.H {
+	rideStatusMap := make(map[string]int64, len(ridesFacet.ByStatus))
+	for _, row := range ridesFacet.ByStatus {
+		rideStatusMap[row.ID] = row.Count
+	}
+
+	bookingStatusMap := make(map[string]int64, len(bookingsFacet.ByStatus))
+	for _, row := range bookingsFacet.ByStatus {
+		bookingStatusMap[row.ID] = row.Count
+	}
+
+	var totalParcels, pendingParcels, shippedParcels int64
+	for _, row := range bookingsFacet.ParcelsByStatus {
+		totalParcels += row.Count
+		switch row.ID {
+		case string(models.BookingStatusPending):
+			pendingParcels = row.Count
+		case string(models.BookingStatusAccepted):
+			shippedParcels = row.Count
+		}
+	}
+
+	userRoleMap := make(map[string]int64, len(usersFacet.ByRole))
+	for _, row := range usersFacet.ByRole {
+		userRoleMap[row.ID] = row.Count
+	}
+
+	monthlyTrend := buildMonthlyTrendRows(now, ridesFacet.MonthlyTrend)
+
+	return gin.H{
 		"rides": bson.M{
-			"total":     totalRides,
-			"available": availableRides,
-			"ongoing":   ongoingRides,
-			"completed": completedRides,
-			"cancelled": cancelledRides,
+			"total":     firstFacetCount(ridesFacet.Total),
+			"available": rideStatusMap[string(models.RideStatusAvailable)],
+			"ongoing":   rideStatusMap[string(models.RideStatusOngoing)],
+			"completed": rideStatusMap[string(models.RideStatusCompleted)],
+			"cancelled": rideStatusMap[string(models.RideStatusCancelled)],
 		},
 		"bookings": bson.M{
-			"total":     totalBookings,
-			"pending":   pendingBookings,
-			"accepted":  acceptedBookings,
-			"rejected":  rejectedBookings,
-			"completed": completedBookings,
-			"cancelled": cancelledBookings,
+			"total":     firstFacetCount(bookingsFacet.Total),
+			"pending":   bookingStatusMap[string(models.BookingStatusPending)],
+			"accepted":  bookingStatusMap[string(models.BookingStatusAccepted)],
+			"rejected":  bookingStatusMap[string(models.BookingStatusRejected)],
+			"completed": bookingStatusMap[string(models.BookingStatusCompleted)],
+			"cancelled": bookingStatusMap[string(models.BookingStatusCancelled)],
 		},
 		"parcels": bson.M{
 			"total":   totalParcels,
@@ -143,25 +159,194 @@ func AdminStats(c *gin.Context) {
 			"shipped": shippedParcels,
 		},
 		"users": bson.M{
-			"total":      totalUsers,
-			"drivers":    totalDrivers,
-			"passengers": totalPassengers,
+			"total":      firstFacetCount(usersFacet.Total),
+			"drivers":    userRoleMap["driver"],
+			"passengers": userRoleMap["passenger"],
 		},
-		"routes":       routeCount,
+		"routes":       firstFacetCount(ridesFacet.UniqueRoutes),
 		"trends":       monthlyTrend,
 		"monthlyTrend": monthlyTrend,
-	})
+	}
 }
 
-// AdminParcels returns a list of all parcel bookings for the admin dashboard.
+func computeAdminStats(ctx context.Context, now time.Time) (gin.H, error) {
+	ridesCol := secondaryReadCollection("rides")
+	bookingsCol := secondaryReadCollection("bookings")
+	usersCol := secondaryReadCollection("users")
+	if ridesCol == nil || bookingsCol == nil || usersCol == nil {
+		return nil, errDatabaseUnavailable
+	}
+
+	sixMonthsStart := time.Date(now.Year(), now.Month()-5, 1, 0, 0, 0, 0, time.UTC)
+	currentMonthEnd := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC).Add(-time.Nanosecond)
+
+	var (
+		ridesFacet    ridesStatsFacetResult
+		bookingsFacet bookingsStatsFacetResult
+		usersFacet    usersStatsFacetResult
+	)
+
+	g, gCtx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		pipeline := mongo.Pipeline{
+			{{Key: "$facet", Value: bson.M{
+				"total": bson.A{bson.M{"$count": "count"}},
+				"byStatus": bson.A{
+					bson.M{"$group": bson.M{"_id": "$status", "count": bson.M{"$sum": 1}}},
+				},
+				"uniqueRoutes": bson.A{
+					bson.M{"$group": bson.M{"_id": bson.M{"pickup": "$pickup", "dropoff": "$dropoff"}}},
+					bson.M{"$count": "count"},
+				},
+				"monthlyTrend": bson.A{
+					bson.M{"$match": bson.M{"createdAt": bson.M{"$gte": sixMonthsStart, "$lte": currentMonthEnd}}},
+					bson.M{"$group": bson.M{
+						"_id":   bson.M{"year": bson.M{"$year": "$createdAt"}, "month": bson.M{"$month": "$createdAt"}},
+						"count": bson.M{"$sum": 1},
+					}},
+				},
+			}}},
+		}
+		cursor, err := ridesCol.Aggregate(gCtx, pipeline)
+		if err != nil {
+			return err
+		}
+		var out []ridesStatsFacetResult
+		if err := decodeCursorAll(gCtx, cursor, &out); err != nil {
+			return err
+		}
+		if len(out) > 0 {
+			ridesFacet = out[0]
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		pipeline := mongo.Pipeline{
+			{{Key: "$facet", Value: bson.M{
+				"total": bson.A{bson.M{"$count": "count"}},
+				"byStatus": bson.A{
+					bson.M{"$group": bson.M{"_id": "$status", "count": bson.M{"$sum": 1}}},
+				},
+				"parcelsByStatus": bson.A{
+					bson.M{"$match": bson.M{"type": "parcel"}},
+					bson.M{"$group": bson.M{"_id": "$status", "count": bson.M{"$sum": 1}}},
+				},
+			}}},
+		}
+		cursor, err := bookingsCol.Aggregate(gCtx, pipeline)
+		if err != nil {
+			return err
+		}
+		var out []bookingsStatsFacetResult
+		if err := decodeCursorAll(gCtx, cursor, &out); err != nil {
+			return err
+		}
+		if len(out) > 0 {
+			bookingsFacet = out[0]
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		pipeline := mongo.Pipeline{
+			{{Key: "$facet", Value: bson.M{
+				"total": bson.A{bson.M{"$count": "count"}},
+				"byRole": bson.A{
+					bson.M{"$match": bson.M{"role": bson.M{"$in": []string{"driver", "passenger"}}}},
+					bson.M{"$group": bson.M{"_id": "$role", "count": bson.M{"$sum": 1}}},
+				},
+			}}},
+		}
+		cursor, err := usersCol.Aggregate(gCtx, pipeline)
+		if err != nil {
+			return err
+		}
+		var out []usersStatsFacetResult
+		if err := decodeCursorAll(gCtx, cursor, &out); err != nil {
+			return err
+		}
+		if len(out) > 0 {
+			usersFacet = out[0]
+		}
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return assembleAdminStatsPayload(now, ridesFacet, bookingsFacet, usersFacet), nil
+}
+
+// AdminStats returns aggregated dashboard KPIs computed via 3 parallel $facet aggregations
+// on SecondaryPreferred with a short 15s L1 cache and singleflight coalescing.
+func AdminStats(c *gin.Context) {
+	now := time.Now()
+	adminStatsMu.RLock()
+	if adminStatsCached != nil && now.Before(adminStatsExpiresAt) {
+		cached := adminStatsCached
+		adminStatsMu.RUnlock()
+		c.JSON(http.StatusOK, cached)
+		return
+	}
+	adminStatsMu.RUnlock()
+
+	ch := adminStatsFlight.DoChan("admin_stats", func() (interface{}, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		payload, err := computeAdminStats(ctx, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		adminStatsMu.Lock()
+		adminStatsCached = payload
+		adminStatsExpiresAt = time.Now().Add(adminStatsCacheTTL)
+		adminStatsMu.Unlock()
+		return payload, nil
+	})
+
+	select {
+	case <-c.Request.Context().Done():
+		c.JSON(http.StatusRequestTimeout, gin.H{"error": "Request cancelled"})
+		return
+	case res := <-ch:
+		if res.Err != nil {
+			if errors.Is(res.Err, errDatabaseUnavailable) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Database unavailable"})
+				return
+			}
+			c.JSON(config.DBErrorHTTPStatus(res.Err), gin.H{"error": "Failed to compute admin statistics"})
+			return
+		}
+		c.JSON(http.StatusOK, res.Val.(gin.H))
+	}
+}
+
+// AdminParcels returns a list of parcel bookings for the admin dashboard.
 func AdminParcels(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	cursor, err := config.Database.Collection("bookings").Find(
+	bookingsCol := requireReadCollection(c, "bookings", nil)
+	if bookingsCol == nil {
+		return
+	}
+
+	limit, offset := parseQueryPagination(c, 100, 200, 10000)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit).
+		SetProjection(bson.M{
+			"_id": 1, "passengerId": 1, "parcelSize": 1, "recipientName": 1,
+			"pickup": 1, "dropoff": 1, "status": 1, "price": 1, "createdAt": 1, "contactNumber": 1,
+		})
+
+	cursor, err := bookingsCol.Find(
 		ctx,
 		bson.M{"type": "parcel"},
-		options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(100),
+		opts,
 	)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch parcels"})
@@ -198,7 +383,11 @@ func AdminParcels(c *gin.Context) {
 	}
 	senderNames := make(map[primitive.ObjectID]string, len(senderIDs))
 	if len(senderIDs) > 0 {
-		sCursor, sErr := config.Database.Collection("users").Find(ctx,
+		usersCol := requireReadCollection(c, "users", nil)
+		if usersCol == nil {
+			return
+		}
+		sCursor, sErr := usersCol.Find(ctx,
 			bson.M{"_id": bson.M{"$in": senderIDs}},
 			options.Find().SetProjection(bson.M{"name": 1}),
 		)
@@ -246,15 +435,27 @@ func AdminParcels(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-// AdminUsersList returns all registered users with role, join date and ride count.
+// AdminUsersList returns registered users with role, join date and ride count.
 func AdminUsersList(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	cursor, err := config.Database.Collection("users").Find(
+	usersCol := requireReadCollection(c, "users", nil)
+	if usersCol == nil {
+		return
+	}
+
+	limit, offset := parseQueryPagination(c, 200, 500, 20000)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "_id", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit).
+		SetProjection(bson.M{"_id": 1, "name": 1, "phone_number": 1, "role": 1})
+
+	cursor, err := usersCol.Find(
 		ctx,
 		bson.M{},
-		options.Find().SetSort(bson.D{{Key: "_id", Value: -1}}).SetLimit(200),
+		opts,
 	)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch users"})
@@ -281,11 +482,15 @@ func AdminUsersList(c *gin.Context) {
 
 	driverRideCounts := make(map[primitive.ObjectID]int64)
 	if len(driverIDs) > 0 {
+		ridesCol := requireReadCollection(c, "rides", nil)
+		if ridesCol == nil {
+			return
+		}
 		pipeline := mongo.Pipeline{
 			{{Key: "$match", Value: bson.M{"driverId": bson.M{"$in": driverIDs}}}},
 			{{Key: "$group", Value: bson.M{"_id": "$driverId", "count": bson.M{"$sum": 1}}}},
 		}
-		dCursor, dErr := config.Database.Collection("rides").Aggregate(ctx, pipeline)
+		dCursor, dErr := ridesCol.Aggregate(ctx, pipeline)
 		if dErr != nil {
 			c.JSON(config.DBErrorHTTPStatus(dErr), gin.H{"error": "Failed to aggregate driver ride counts"})
 			return
@@ -305,11 +510,15 @@ func AdminUsersList(c *gin.Context) {
 
 	passengerBookingCounts := make(map[primitive.ObjectID]int64)
 	if len(passengerIDs) > 0 {
+		bookingsCol := requireReadCollection(c, "bookings", nil)
+		if bookingsCol == nil {
+			return
+		}
 		pipeline := mongo.Pipeline{
 			{{Key: "$match", Value: bson.M{"passengerId": bson.M{"$in": passengerIDs}}}},
 			{{Key: "$group", Value: bson.M{"_id": "$passengerId", "count": bson.M{"$sum": 1}}}},
 		}
-		pCursor, pErr := config.Database.Collection("bookings").Aggregate(ctx, pipeline)
+		pCursor, pErr := bookingsCol.Aggregate(ctx, pipeline)
 		if pErr != nil {
 			c.JSON(config.DBErrorHTTPStatus(pErr), gin.H{"error": "Failed to aggregate passenger booking counts"})
 			return
@@ -419,93 +628,158 @@ func AdminCleanupIncompleteUsers(c *gin.Context) {
 	})
 }
 
-// AdminReports generates and streams a CSV report for the given type.
+func buildAdminPriceAddFieldsStage() bson.D {
+	return bson.D{{Key: "$addFields", Value: bson.M{
+		"_parsedPrice": bson.M{
+			"$regexFind": bson.M{
+				"input": bson.M{
+					"$replaceAll": bson.M{
+						"input": bson.M{
+							"$convert": bson.M{
+								"input":   "$price",
+								"to":      "string",
+								"onError": "0",
+								"onNull":  "0",
+							},
+						},
+						"find":        ",",
+						"replacement": "",
+					},
+				},
+				"regex": `[0-9]+(\.[0-9]+)?`,
+			},
+		},
+	}}}
+}
+
+func buildAdminNumericPriceExpr() bson.M {
+	return bson.M{
+		"$toDouble": bson.M{
+			"$ifNull": []interface{}{"$_parsedPrice.match", "0"},
+		},
+	}
+}
+
+// AdminReports generates and streams a CSV report for the given type using
+// MongoDB aggregation pipelines on SecondaryPreferred instead of loading all docs into RAM.
 func AdminReports(c *gin.Context) {
 	reportType := c.Param("type")
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
+
+	bookingsCol := secondaryReadCollection("bookings")
+	if bookingsCol == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Database unavailable"})
+		return
+	}
+	activeStatuses := []string{string(models.BookingStatusAccepted), string(models.BookingStatusCompleted)}
 
 	switch reportType {
 	case "daily_bookings":
 		since := time.Now().AddDate(0, 0, -30)
-		cursor, err := config.Database.Collection("bookings").Find(ctx, bson.M{"createdAt": bson.M{"$gte": since}})
+		opts := options.Find().
+			SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+			SetLimit(10000).
+			SetBatchSize(1000).
+			SetProjection(bson.M{"_id": 1, "createdAt": 1, "pickup": 1, "dropoff": 1, "type": 1, "status": 1})
+		cursor, err := bookingsCol.Find(ctx, bson.M{"createdAt": bson.M{"$gte": since}}, opts)
 		if err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch bookings report"})
 			return
 		}
-		var bookings []models.Booking
-		if err := decodeCursorAll(ctx, cursor, &bookings); err != nil {
-			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse bookings report"})
+		defer cursor.Close(ctx)
+
+		var out strings.Builder
+		out.WriteString("BookingID,Date,Route,Type,Status\n")
+		for cursor.Next(ctx) {
+			var b models.Booking
+			if err := cursor.Decode(&b); err != nil {
+				c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse bookings report"})
+				return
+			}
+			routeStr := sanitizeCSV(fmt.Sprintf("%s → %s", b.Pickup, b.Dropoff))
+			fmt.Fprintf(&out, "%s,%s,%s,%s,%s\n", b.ID.Hex(), b.CreatedAt.Format("2006-01-02"), routeStr, sanitizeCSV(b.Type), sanitizeCSV(b.Status))
+		}
+		if err := cursor.Err(); err != nil {
+			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to read bookings report"})
 			return
 		}
 		c.Header("Content-Type", "text/csv")
 		c.Header("Content-Disposition", `attachment; filename="daily_bookings.csv"`)
-		c.String(http.StatusOK, "BookingID,Date,Route,Type,Status\n")
-		for _, b := range bookings {
-			routeStr := sanitizeCSV(fmt.Sprintf("%s → %s", b.Pickup, b.Dropoff))
-			c.String(http.StatusOK, fmt.Sprintf("%s,%s,%s,%s,%s\n", b.ID.Hex(), b.CreatedAt.Format("2006-01-02"), routeStr, sanitizeCSV(b.Type), sanitizeCSV(b.Status)))
-		}
+		c.String(http.StatusOK, out.String())
+
 	case "revenue":
-		cursor, err := config.Database.Collection("bookings").Find(ctx, bson.M{
-			"status": bson.M{"$in": []string{string(models.BookingStatusAccepted), string(models.BookingStatusCompleted)}},
-		})
+		pipeline := mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"status": bson.M{"$in": activeStatuses}}}},
+			buildAdminPriceAddFieldsStage(),
+			{{Key: "$group", Value: bson.M{
+				"_id":   bson.M{"pickup": "$pickup", "dropoff": "$dropoff"},
+				"count": bson.M{"$sum": 1},
+				"total": bson.M{"$sum": buildAdminNumericPriceExpr()},
+			}}},
+			{{Key: "$sort", Value: bson.D{{Key: "total", Value: -1}}}},
+		}
+		cursor, err := bookingsCol.Aggregate(ctx, pipeline)
 		if err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch revenue report"})
 			return
 		}
-		var bookings []models.Booking
-		if err := decodeCursorAll(ctx, cursor, &bookings); err != nil {
+		var rows []struct {
+			ID struct {
+				Pickup  string `bson:"pickup"`
+				Dropoff string `bson:"dropoff"`
+			} `bson:"_id"`
+			Count int     `bson:"count"`
+			Total float64 `bson:"total"`
+		}
+		if err := decodeCursorAll(ctx, cursor, &rows); err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse revenue report"})
 			return
 		}
 
+		var out strings.Builder
+		out.WriteString("Route,Bookings,Revenue (₹)\n")
+		for _, r := range rows {
+			routeKey := fmt.Sprintf("%s → %s", r.ID.Pickup, r.ID.Dropoff)
+			fmt.Fprintf(&out, "%s,%d,%.2f\n", sanitizeCSV(routeKey), r.Count, r.Total)
+		}
 		c.Header("Content-Type", "text/csv")
 		c.Header("Content-Disposition", `attachment; filename="revenue.csv"`)
-		c.String(http.StatusOK, "Route,Bookings,Revenue (₹)\n")
+		c.String(http.StatusOK, out.String())
 
-		type routeAgg struct {
-			count int
-			total float64
-		}
-		routeMap := make(map[string]*routeAgg)
-		for _, b := range bookings {
-			routeKey := fmt.Sprintf("%s → %s", b.Pickup, b.Dropoff)
-			if _, exists := routeMap[routeKey]; !exists {
-				routeMap[routeKey] = &routeAgg{}
-			}
-			routeMap[routeKey].count++
-			routeMap[routeKey].total += parsePriceFloat(b.Price)
-		}
-
-		for routeKey, agg := range routeMap {
-			c.String(http.StatusOK, fmt.Sprintf("%s,%d,%.2f\n", sanitizeCSV(routeKey), agg.count, agg.total))
-		}
 	case "payouts":
-		cursor, err := config.Database.Collection("bookings").Find(ctx, bson.M{
-			"status": bson.M{"$in": []string{string(models.BookingStatusAccepted), string(models.BookingStatusCompleted)}},
-		})
+		pipeline := mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"status": bson.M{"$in": activeStatuses}}}},
+			buildAdminPriceAddFieldsStage(),
+			{{Key: "$group", Value: bson.M{
+				"_id":   "$rideId",
+				"total": bson.M{"$sum": buildAdminNumericPriceExpr()},
+			}}},
+			{{Key: "$sort", Value: bson.D{{Key: "total", Value: -1}}}},
+		}
+		cursor, err := bookingsCol.Aggregate(ctx, pipeline)
 		if err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch payouts report"})
 			return
 		}
-		var bookings []models.Booking
-		if err := decodeCursorAll(ctx, cursor, &bookings); err != nil {
+		var rows []struct {
+			RideID primitive.ObjectID `bson:"_id"`
+			Total  float64            `bson:"total"`
+		}
+		if err := decodeCursorAll(ctx, cursor, &rows); err != nil {
 			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse payouts report"})
 			return
 		}
 
+		var out strings.Builder
+		out.WriteString("RideID,Status,TotalPayout (₹)\n")
+		for _, r := range rows {
+			fmt.Fprintf(&out, "%s,Pending,%.2f\n", r.RideID.Hex(), r.Total)
+		}
 		c.Header("Content-Type", "text/csv")
 		c.Header("Content-Disposition", `attachment; filename="payouts.csv"`)
-		c.String(http.StatusOK, "RideID,Status,TotalPayout (₹)\n")
+		c.String(http.StatusOK, out.String())
 
-		payoutMap := make(map[primitive.ObjectID]float64)
-		for _, b := range bookings {
-			payoutMap[b.RideID] += parsePriceFloat(b.Price)
-		}
-
-		for rideID, total := range payoutMap {
-			c.String(http.StatusOK, fmt.Sprintf("%s,Pending,%.2f\n", rideID.Hex(), total))
-		}
 	default:
 		c.String(http.StatusBadRequest, "Unknown report type")
 	}
@@ -542,7 +816,20 @@ func fmtFloat(f float64) string   { return fmt.Sprintf("%.2f", f) }
 func AdminBookings(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	cursor, err := config.Database.Collection("bookings").Find(ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(100))
+	bookingsCol := requireReadCollection(c, "bookings", nil)
+	if bookingsCol == nil {
+		return
+	}
+	limit, offset := parseQueryPagination(c, 100, 200, 10000)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit).
+		SetProjection(bson.M{
+			"_id": 1, "bookingId": 1, "passengerId": 1, "rideId": 1,
+			"status": 1, "seatsRequested": 1, "createdAt": 1,
+		})
+	cursor, err := bookingsCol.Find(ctx, bson.M{}, opts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch bookings"})
 		return
@@ -581,7 +868,11 @@ func AdminBookings(c *gin.Context) {
 
 	passengerMap := make(map[primitive.ObjectID]models.User, len(passengerIDs))
 	if len(passengerIDs) > 0 {
-		uCursor, uErr := config.Database.Collection("users").Find(
+		usersCol := requireReadCollection(c, "users", nil)
+		if usersCol == nil {
+			return
+		}
+		uCursor, uErr := usersCol.Find(
 			ctx,
 			bson.M{"_id": bson.M{"$in": passengerIDs}},
 			options.Find().SetProjection(bson.M{"name": 1, "phone_number": 1}),
@@ -602,7 +893,11 @@ func AdminBookings(c *gin.Context) {
 
 	rideMap := make(map[primitive.ObjectID]models.Ride, len(rideIDs))
 	if len(rideIDs) > 0 {
-		rCursor, rErr := config.Database.Collection("rides").Find(
+		ridesCol := requireReadCollection(c, "rides", nil)
+		if ridesCol == nil {
+			return
+		}
+		rCursor, rErr := ridesCol.Find(
 			ctx,
 			bson.M{"_id": bson.M{"$in": rideIDs}},
 			options.Find().SetProjection(bson.M{"driverName": 1, "pickup": 1, "dropoff": 1}),
@@ -833,7 +1128,17 @@ func buildAdminDriverRow(d models.User, totalRides int64) adminDriverRow {
 func AdminDrivers(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	cursor, err := config.Database.Collection("users").Find(ctx, bson.M{"role": "driver"}, options.Find().SetSort(bson.D{{Key: "submitted_at", Value: -1}}))
+	usersCol := requireReadCollection(c, "users", nil)
+	if usersCol == nil {
+		return
+	}
+	limit, offset := parseQueryPagination(c, 200, 500, 10000)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "submitted_at", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit).
+		SetProjection(bson.M{"otp": 0, "otp_expiry": 0, "fcm_token": 0, "fcm_tokens": 0, "token_version": 0, "trusted_contacts": 0})
+	cursor, err := usersCol.Find(ctx, bson.M{"role": "driver"}, opts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch drivers"})
 		return
@@ -851,11 +1156,15 @@ func AdminDrivers(c *gin.Context) {
 	}
 	driverRideCounts := make(map[primitive.ObjectID]int64, len(driverIDs))
 	if len(driverIDs) > 0 {
+		ridesCol := requireReadCollection(c, "rides", nil)
+		if ridesCol == nil {
+			return
+		}
 		pipeline := mongo.Pipeline{
 			{{Key: "$match", Value: bson.M{"driverId": bson.M{"$in": driverIDs}}}},
 			{{Key: "$group", Value: bson.M{"_id": "$driverId", "count": bson.M{"$sum": 1}}}},
 		}
-		dCursor, dErr := config.Database.Collection("rides").Aggregate(ctx, pipeline)
+		dCursor, dErr := ridesCol.Aggregate(ctx, pipeline)
 		if dErr != nil {
 			c.JSON(config.DBErrorHTTPStatus(dErr), gin.H{"error": "Failed to aggregate driver ride counts"})
 			return
@@ -1004,7 +1313,10 @@ func AdminVerifyDriver(c *gin.Context) {
 		msg = "Your documents were rejected. Reason: " + reasonToSet
 	}
 	if title != "" {
-		CreateNotification(driverId, title, msg, "document_verification", "", nil)
+		t, m, dID := title, msg, driverId
+		utils.SubmitBackgroundTask(func(_ context.Context) {
+			_ = CreateNotification(dID, t, m, "document_verification", "", nil)
+		})
 	}
 
 	actingAdmin := callerAdminID(c)
@@ -1123,11 +1435,12 @@ func AdminRequestReKYC(c *gin.Context) {
 	sendRetiredRideNotices(rekycNotices)
 	notifyAdminsForRetiredBookings(rekycNotices, "driver Re-KYC requested")
 
-	// Send Push & In-app Notification to Driver after transaction commits
-	title := "Re-KYC Required"
-	msg := reason
-	CreateNotification(driverId, title, msg, "document_verification", "", map[string]string{
-		"action": "rekyc",
+	// Send Push & In-app Notification to Driver after transaction commits (bounded pool)
+	rekycDriverID, rekycMsg := driverId, reason
+	utils.SubmitBackgroundTask(func(_ context.Context) {
+		_ = CreateNotification(rekycDriverID, "Re-KYC Required", rekycMsg, "document_verification", "", map[string]string{
+			"action": "rekyc",
+		})
 	})
 
 	NotifyAdminsAsync(AdminNotificationInput{
@@ -1162,6 +1475,11 @@ func AdminDeleteDriver(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
+
+	if config.Database == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Database unavailable"})
+		return
+	}
 
 	// Verify the user exists and is actually a driver
 	var driver models.User
@@ -1279,6 +1597,7 @@ func AdminDeleteDriver(c *gin.Context) {
 		respondTxError(c, err, "Failed to delete driver")
 		return
 	}
+	middleware.InvalidateAuthUserCache(driverId)
 
 	NotifyAdminsAsync(AdminNotificationInput{
 		Title:          "Driver Account Deleted",
@@ -1306,7 +1625,17 @@ func AdminDeleteDriver(c *gin.Context) {
 func AdminRidesList(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	cursor, err := config.Database.Collection("rides").Find(ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(50))
+	ridesCol := requireReadCollection(c, "rides", nil)
+	if ridesCol == nil {
+		return
+	}
+	limit, offset := parseQueryPagination(c, 50, 200, 10000)
+	opts := options.Find().
+		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
+		SetSkip(offset).
+		SetLimit(limit).
+		SetProjection(rideListExclusionProjection)
+	cursor, err := ridesCol.Find(ctx, bson.M{}, opts)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch rides"})
 		return
@@ -1325,7 +1654,11 @@ func AdminRidesList(c *gin.Context) {
 
 	bookedSeatCount := make(map[primitive.ObjectID]int, len(rideIDs))
 	if len(rideIDs) > 0 {
-		bookingCursor, err := config.Database.Collection("bookings").Find(
+		bookingsCol := requireReadCollection(c, "bookings", nil)
+		if bookingsCol == nil {
+			return
+		}
+		bookingCursor, err := bookingsCol.Find(
 			ctx,
 			bson.M{
 				"rideId": bson.M{"$in": rideIDs},
@@ -1392,8 +1725,14 @@ func bsonInt32Val(v interface{}) int32 {
 }
 
 func AdminRoutesAnalytics(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
+	ridesCol := requireReadCollection(c, "rides", nil)
+	if ridesCol == nil {
+		return
+	}
+	limit, offset := parseQueryPagination(c, 100, 200, 5000)
+
 	pipeline := mongo.Pipeline{
 		{{Key: "$group", Value: bson.M{
 			"_id":           bson.M{"pickup": "$pickup", "dropoff": "$dropoff"},
@@ -1402,8 +1741,14 @@ func AdminRoutesAnalytics(c *gin.Context) {
 			"topDriver":     bson.M{"$first": "$driverName"},
 			"avgPrice":      bson.M{"$avg": "$pricePerSeat"},
 		}}},
+		{{Key: "$sort", Value: bson.D{{Key: "totalRides", Value: -1}}}},
 	}
-	cursor, err := config.Database.Collection("rides").Aggregate(ctx, pipeline)
+	if offset > 0 {
+		pipeline = append(pipeline, bson.D{{Key: "$skip", Value: offset}})
+	}
+	pipeline = append(pipeline, bson.D{{Key: "$limit", Value: limit}})
+
+	cursor, err := ridesCol.Aggregate(ctx, pipeline)
 	if err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch route analytics"})
 		return
