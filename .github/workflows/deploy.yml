@@ -188,6 +188,8 @@ jobs:
         '
 
         trap 'rm -f env.json' EXIT
+        # Note: asia-south2 default project quota CpuAllocPerProjectRegion is 20,000m (20 vCPU),
+        # so keep (CLOUD_RUN_MAX_INSTANCES * CLOUD_RUN_CPU) <= 20 unless quota is increased.
         gcloud run deploy raahi-api \
           --image asia-south2-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/raahi/backend:${{ github.sha }} \
           --region asia-south2 \
@@ -197,7 +199,7 @@ jobs:
           --cpu=${{ vars.CLOUD_RUN_CPU || '1' }} \
           --memory=${{ vars.CLOUD_RUN_MEMORY || '1Gi' }} \
           --min-instances=${{ vars.CLOUD_RUN_MIN_INSTANCES || '1' }} \
-          --max-instances=${{ vars.CLOUD_RUN_MAX_INSTANCES || '25' }} \
+          --max-instances=${{ vars.CLOUD_RUN_MAX_INSTANCES || '20' }} \
           --timeout=60 \
           --cpu-boost \
           --env-vars-file env.json
