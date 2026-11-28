@@ -597,6 +597,11 @@ func GetMyNotifications(c *gin.Context) {
 		return
 	}
 
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	role := resolveCallerRole(c, userId)
 	retention := resolveNotificationRetention(role, c.Query("days"))
 	cutoff := time.Now().Add(-retention)
@@ -605,14 +610,19 @@ func GetMyNotifications(c *gin.Context) {
 	unreadOnly := unreadStr == "true" || unreadStr == "1"
 	filter := buildNotificationQueryFilter(userId, cutoff, unreadOnly, c.Query("category"), c.Query("type"))
 	limit, offset := parseNotificationsPagination(c.Query("limit"), c.Query("offset"), c.Query("skip"))
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = 500
+		queryOffset = 0
+	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
 	opts := options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).
-		SetLimit(limit).
-		SetSkip(offset)
+		SetLimit(queryLimit).
+		SetSkip(queryOffset)
 
 	cursor, err := notifCol.Find(ctx, filter, opts)
 	if err != nil {
@@ -629,6 +639,19 @@ func GetMyNotifications(c *gin.Context) {
 	if err = cursor.Err(); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Notifications stream interrupted"})
 		return
+	}
+
+	if searchQuery != "" {
+		notifications = filterAndSortByAdminQuery(notifications, searchQuery, func(n models.Notification) []string {
+			fields := []string{n.ID.Hex(), n.Title, n.Message, n.Type, n.Category, n.TargetView, n.RelatedId}
+			for _, v := range n.Metadata {
+				if v != "" {
+					fields = append(fields, v)
+				}
+			}
+			return fields
+		})
+		notifications = paginateAdminSlice(notifications, limit, offset)
 	}
 
 	if notifications == nil {

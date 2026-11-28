@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"raahi-backend/config"
 	"raahi-backend/middleware"
 	"raahi-backend/models"
+	"raahi-backend/services"
 	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
@@ -41,6 +43,65 @@ func clearAdminStatsCache() {
 	adminStatsCached = nil
 	adminStatsExpiresAt = time.Time{}
 	adminStatsMu.Unlock()
+}
+
+const adminSearchScanLimit = int64(1000)
+
+func parseAdminSearchQuery(c *gin.Context) (string, bool) {
+	if c == nil {
+		return "", true
+	}
+	q := strings.TrimSpace(c.Query("q"))
+	if q == "" {
+		q = strings.TrimSpace(c.Query("search"))
+	}
+	if len(q) > 200 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Search query too long"})
+		return "", false
+	}
+	return q, true
+}
+
+func filterAndSortByAdminQuery[T any](items []T, query string, fieldsFn func(T) []string) []T {
+	if strings.TrimSpace(query) == "" {
+		return items
+	}
+	type scoredItem struct {
+		item  T
+		score float64
+	}
+	matched := make([]scoredItem, 0, len(items))
+	for _, it := range items {
+		if ok, score := services.ScoreAdminQuery(query, fieldsFn(it)...); ok {
+			matched = append(matched, scoredItem{item: it, score: score})
+		}
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		return matched[i].score > matched[j].score
+	})
+	out := make([]T, len(matched))
+	for i := range matched {
+		out[i] = matched[i].item
+	}
+	return out
+}
+
+func paginateAdminSlice[T any](items []T, limit, offset int64) []T {
+	if len(items) == 0 {
+		return []T{}
+	}
+	start := int(offset)
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(items) {
+		return []T{}
+	}
+	end := len(items)
+	if limit > 0 && start+int(limit) < end {
+		end = start + int(limit)
+	}
+	return items[start:end]
 }
 
 type adminFacetCountRow struct {
@@ -323,6 +384,19 @@ func AdminStats(c *gin.Context) {
 	}
 }
 
+type adminParcelRow struct {
+	ID            string `json:"id"`
+	Type          string `json:"type"`
+	Sender        string `json:"sender"`
+	Recipient     string `json:"recipient"`
+	Pickup        string `json:"pickup"`
+	Dropoff       string `json:"dropoff"`
+	Status        string `json:"status"`
+	Price         string `json:"price"`
+	Date          string `json:"date"`
+	ContactNumber string `json:"contactNumber"`
+}
+
 // AdminParcels returns a list of parcel bookings for the admin dashboard.
 func AdminParcels(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -333,11 +407,21 @@ func AdminParcels(c *gin.Context) {
 		return
 	}
 
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 100, 200, 10000)
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = adminSearchScanLimit
+		queryOffset = 0
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
-		SetSkip(offset).
-		SetLimit(limit).
+		SetSkip(queryOffset).
+		SetLimit(queryLimit).
 		SetProjection(bson.M{
 			"_id": 1, "passengerId": 1, "parcelSize": 1, "recipientName": 1,
 			"pickup": 1, "dropoff": 1, "status": 1, "price": 1, "createdAt": 1, "contactNumber": 1,
@@ -357,19 +441,6 @@ func AdminParcels(c *gin.Context) {
 	if err := decodeCursorAll(ctx, cursor, &parcels); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse parcels"})
 		return
-	}
-
-	type ParcelRow struct {
-		ID            string `json:"id"`
-		Type          string `json:"type"`
-		Sender        string `json:"sender"`
-		Recipient     string `json:"recipient"`
-		Pickup        string `json:"pickup"`
-		Dropoff       string `json:"dropoff"`
-		Status        string `json:"status"`
-		Price         string `json:"price"`
-		Date          string `json:"date"`
-		ContactNumber string `json:"contactNumber"`
 	}
 
 	// PERF: Load all senders in ONE query instead of one query per parcel (N+1).
@@ -411,11 +482,11 @@ func AdminParcels(c *gin.Context) {
 		}
 	}
 
-	var result []ParcelRow
+	var result []adminParcelRow
 	for _, p := range parcels {
 		sender := struct{ Name string }{Name: senderNames[p.PassengerID]}
 
-		result = append(result, ParcelRow{
+		result = append(result, adminParcelRow{
 			ID:            "RA-P-" + p.ID.Hex()[len(p.ID.Hex())-4:],
 			Type:          p.ParcelSize,
 			Sender:        sender.Name,
@@ -429,10 +500,36 @@ func AdminParcels(c *gin.Context) {
 		})
 	}
 
+	if searchQuery != "" {
+		result = filterAndSortByAdminQuery(result, searchQuery, func(row adminParcelRow) []string {
+			return []string{
+				row.ID,
+				row.Type,
+				row.Sender,
+				row.Recipient,
+				row.Pickup,
+				row.Dropoff,
+				row.Pickup + " → " + row.Dropoff,
+				row.Status,
+				row.ContactNumber,
+			}
+		})
+		result = paginateAdminSlice(result, limit, offset)
+	}
+
 	if result == nil {
-		result = []ParcelRow{}
+		result = []adminParcelRow{}
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+type adminUserRow struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Phone      string `json:"phone"`
+	Role       string `json:"role"`
+	JoinedAt   string `json:"joinedAt"`
+	TotalRides int64  `json:"totalRides"`
 }
 
 // AdminUsersList returns registered users with role, join date and ride count.
@@ -445,12 +542,22 @@ func AdminUsersList(c *gin.Context) {
 		return
 	}
 
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 200, 500, 20000)
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = adminSearchScanLimit
+		queryOffset = 0
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "_id", Value: -1}}).
-		SetSkip(offset).
-		SetLimit(limit).
-		SetProjection(bson.M{"_id": 1, "name": 1, "phone_number": 1, "role": 1})
+		SetSkip(queryOffset).
+		SetLimit(queryLimit).
+		SetProjection(bson.M{"_id": 1, "name": 1, "phone_number": 1, "role": 1, "location": 1})
 
 	cursor, err := usersCol.Find(
 		ctx,
@@ -466,6 +573,13 @@ func AdminUsersList(c *gin.Context) {
 	if err := decodeCursorAll(ctx, cursor, &users); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse users"})
 		return
+	}
+
+	if searchQuery != "" {
+		users = filterAndSortByAdminQuery(users, searchQuery, func(u models.User) []string {
+			return []string{u.ID.Hex(), u.Name, u.PhoneNumber, u.Role, u.Location}
+		})
+		users = paginateAdminSlice(users, limit, offset)
 	}
 
 	// PERF: Batch count driver rides and passenger bookings using Mongo aggregation
@@ -536,16 +650,7 @@ func AdminUsersList(c *gin.Context) {
 		}
 	}
 
-	type UserRow struct {
-		ID         string `json:"id"`
-		Name       string `json:"name"`
-		Phone      string `json:"phone"`
-		Role       string `json:"role"`
-		JoinedAt   string `json:"joinedAt"`
-		TotalRides int64  `json:"totalRides"`
-	}
-
-	var result []UserRow
+	var result []adminUserRow
 	for _, u := range users {
 		totalRides := int64(0)
 		if u.Role == "driver" {
@@ -554,7 +659,7 @@ func AdminUsersList(c *gin.Context) {
 			totalRides = passengerBookingCounts[u.ID]
 		}
 
-		result = append(result, UserRow{
+		result = append(result, adminUserRow{
 			ID:         u.ID.Hex(),
 			Name:       u.Name,
 			Phone:      u.PhoneNumber,
@@ -565,7 +670,7 @@ func AdminUsersList(c *gin.Context) {
 	}
 
 	if result == nil {
-		result = []UserRow{}
+		result = []adminUserRow{}
 	}
 	c.JSON(http.StatusOK, result)
 }
@@ -812,6 +917,18 @@ func sanitizeCSV(s string) string {
 func itoa(v int) string           { return fmt.Sprintf("%d", v) }
 func fmtFloat(f float64) string   { return fmt.Sprintf("%.2f", f) }
 
+type adminBookingRow struct {
+	ID             string `json:"id"`
+	BookingID      string `json:"bookingId"`
+	PassengerName  string `json:"passengerName"`
+	PassengerPhone string `json:"passengerPhone"`
+	DriverName     string `json:"driverName"`
+	Ride           string `json:"ride"`
+	Status         string `json:"status"`
+	Seats          int    `json:"seats"`
+	CreatedAt      string `json:"createdAt"`
+}
+
 // Restoring the missing functions
 func AdminBookings(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -820,14 +937,24 @@ func AdminBookings(c *gin.Context) {
 	if bookingsCol == nil {
 		return
 	}
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 100, 200, 10000)
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = adminSearchScanLimit
+		queryOffset = 0
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
-		SetSkip(offset).
-		SetLimit(limit).
+		SetSkip(queryOffset).
+		SetLimit(queryLimit).
 		SetProjection(bson.M{
 			"_id": 1, "bookingId": 1, "passengerId": 1, "rideId": 1,
-			"status": 1, "seatsRequested": 1, "createdAt": 1,
+			"pickup": 1, "dropoff": 1, "status": 1, "seatsRequested": 1, "createdAt": 1,
 		})
 	cursor, err := bookingsCol.Find(ctx, bson.M{}, opts)
 	if err != nil {
@@ -838,17 +965,6 @@ func AdminBookings(c *gin.Context) {
 	if err := decodeCursorAll(ctx, cursor, &bookings); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse bookings"})
 		return
-	}
-	type BookingRow struct {
-		ID             string `json:"id"`
-		BookingID      string `json:"bookingId"`
-		PassengerName  string `json:"passengerName"`
-		PassengerPhone string `json:"passengerPhone"`
-		DriverName     string `json:"driverName"`
-		Ride           string `json:"ride"`
-		Status         string `json:"status"`
-		Seats          int    `json:"seats"`
-		CreatedAt      string `json:"createdAt"`
 	}
 	// PERF: Batch load passengers and rides in two $in queries instead of N+1 FindOne queries.
 	passengerIDs := make([]primitive.ObjectID, 0, len(bookings))
@@ -916,11 +1032,16 @@ func AdminBookings(c *gin.Context) {
 		}
 	}
 
-	var result []BookingRow
+	type scoredBookingRow struct {
+		row       adminBookingRow
+		segPickup string
+		segDrop   string
+	}
+	scoredRows := make([]scoredBookingRow, 0, len(bookings))
 	for _, b := range bookings {
 		p := passengerMap[b.PassengerID]
 		r := rideMap[b.RideID]
-		result = append(result, BookingRow{
+		row := adminBookingRow{
 			ID:             b.ID.Hex(),
 			BookingID:      b.BookingID,
 			PassengerName:  p.Name,
@@ -930,12 +1051,49 @@ func AdminBookings(c *gin.Context) {
 			Status:         b.Status,
 			Seats:          b.SeatsRequested,
 			CreatedAt:      b.CreatedAt.Format("Jan 2, 2006"),
+		}
+		scoredRows = append(scoredRows, scoredBookingRow{
+			row:       row,
+			segPickup: b.Pickup,
+			segDrop:   b.Dropoff,
 		})
 	}
-	if result == nil {
-		result = []BookingRow{}
+
+	if searchQuery != "" {
+		scoredRows = filterAndSortByAdminQuery(scoredRows, searchQuery, func(item scoredBookingRow) []string {
+			return []string{
+				item.row.ID,
+				item.row.BookingID,
+				item.row.PassengerName,
+				item.row.PassengerPhone,
+				item.row.DriverName,
+				item.row.Ride,
+				item.row.Status,
+				item.segPickup,
+				item.segDrop,
+			}
+		})
+		scoredRows = paginateAdminSlice(scoredRows, limit, offset)
+	}
+
+	result := make([]adminBookingRow, len(scoredRows))
+	for i := range scoredRows {
+		result[i] = scoredRows[i].row
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func normalizeAdminBookingBID(queryVal string) string {
+	trimmed := strings.TrimSpace(queryVal)
+	lowerQ := strings.ToLower(trimmed)
+	if strings.HasPrefix(lowerQ, "go") {
+		lowerQ = strings.TrimLeft(lowerQ[2:], "-_ \t")
+	}
+	cleanNum := strings.TrimLeft(lowerQ, "0")
+	if numVal, parseErr := strconv.Atoi(cleanNum); parseErr == nil && numVal > 0 {
+		return fmt.Sprintf("Go-%04d", numVal)
+	}
+	return trimmed
 }
 
 // AdminGetBookingDetails fetches complete details for a booking by BID (e.g. Go-0047) or Mongo ID.
@@ -962,11 +1120,7 @@ func AdminGetBookingDetails(c *gin.Context) {
 			},
 		}
 	} else {
-		normalizedBID := queryVal
-		cleanNum := strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(queryVal), "go-"), "go"), "0")
-		if numVal, parseErr := strconv.Atoi(cleanNum); parseErr == nil && numVal > 0 {
-			normalizedBID = fmt.Sprintf("Go-%04d", numVal)
-		}
+		normalizedBID := normalizeAdminBookingBID(queryVal)
 
 		filter = bson.M{
 			"$or": []bson.M{
@@ -1132,11 +1286,21 @@ func AdminDrivers(c *gin.Context) {
 	if usersCol == nil {
 		return
 	}
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 200, 500, 10000)
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = adminSearchScanLimit
+		queryOffset = 0
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "submitted_at", Value: -1}}).
-		SetSkip(offset).
-		SetLimit(limit).
+		SetSkip(queryOffset).
+		SetLimit(queryLimit).
 		SetProjection(bson.M{"otp": 0, "otp_expiry": 0, "fcm_token": 0, "fcm_tokens": 0, "token_version": 0, "trusted_contacts": 0})
 	cursor, err := usersCol.Find(ctx, bson.M{"role": "driver"}, opts)
 	if err != nil {
@@ -1147,6 +1311,21 @@ func AdminDrivers(c *gin.Context) {
 	if err := decodeCursorAll(ctx, cursor, &drivers); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse drivers"})
 		return
+	}
+
+	if searchQuery != "" {
+		drivers = filterAndSortByAdminQuery(drivers, searchQuery, func(d models.User) []string {
+			loc := d.Location
+			if loc == "" {
+				loc = "Bageshwar"
+			}
+			fields := []string{d.ID.Hex(), d.Name, d.PhoneNumber, loc, d.VerificationStatus}
+			if d.Vehicle != nil {
+				fields = append(fields, d.Vehicle.VehicleName, d.Vehicle.VehicleNumber, d.Vehicle.VehicleType, d.Vehicle.SeatingLayout)
+			}
+			return fields
+		})
+		drivers = paginateAdminSlice(drivers, limit, offset)
 	}
 
 	// PERF: Batch count driver rides in ONE aggregation instead of N+1 CountDocuments queries.
@@ -1622,6 +1801,19 @@ func AdminDeleteDriver(c *gin.Context) {
 	})
 }
 
+type adminRideRow struct {
+	ID         string  `json:"id"`
+	Driver     string  `json:"driver"`
+	Route      string  `json:"route"`
+	Date       string  `json:"date"`
+	Time       string  `json:"departureTime"`
+	Seats      int     `json:"seatsTotal"`
+	Booked     int     `json:"seatsBooked"`
+	Price      float64 `json:"pricePerSeat"`
+	Status     string  `json:"status"`
+	DistanceKm float64 `json:"distanceKm"`
+}
+
 func AdminRidesList(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
@@ -1629,11 +1821,21 @@ func AdminRidesList(c *gin.Context) {
 	if ridesCol == nil {
 		return
 	}
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 50, 200, 10000)
+	queryLimit, queryOffset := limit, offset
+	if searchQuery != "" {
+		queryLimit = adminSearchScanLimit
+		queryOffset = 0
+	}
 	opts := options.Find().
 		SetSort(bson.D{{Key: "createdAt", Value: -1}}).
-		SetSkip(offset).
-		SetLimit(limit).
+		SetSkip(queryOffset).
+		SetLimit(queryLimit).
 		SetProjection(rideListExclusionProjection)
 	cursor, err := ridesCol.Find(ctx, bson.M{}, opts)
 	if err != nil {
@@ -1644,6 +1846,24 @@ func AdminRidesList(c *gin.Context) {
 	if err := decodeCursorAll(ctx, cursor, &rides); err != nil {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse rides"})
 		return
+	}
+
+	if searchQuery != "" {
+		rides = filterAndSortByAdminQuery(rides, searchQuery, func(r models.Ride) []string {
+			return []string{
+				r.ID.Hex(),
+				r.DriverName,
+				r.Pickup,
+				r.Dropoff,
+				r.Pickup + " → " + r.Dropoff,
+				strings.Join(r.Route, " "),
+				r.VehicleModel,
+				r.VehicleNumber,
+				r.Status,
+				r.Date,
+			}
+		})
+		rides = paginateAdminSlice(rides, limit, offset)
 	}
 
 	// Scope accepted/completed seat bookings query to the fetched ride IDs instead of loading the entire collection.
@@ -1687,26 +1907,14 @@ func AdminRidesList(c *gin.Context) {
 		}
 	}
 
-	type RideRow struct {
-		ID         string  `json:"id"`
-		Driver     string  `json:"driver"`
-		Route      string  `json:"route"`
-		Date       string  `json:"date"`
-		Time       string  `json:"departureTime"`
-		Seats      int     `json:"seatsTotal"`
-		Booked     int     `json:"seatsBooked"`
-		Price      float64 `json:"pricePerSeat"`
-		Status     string  `json:"status"`
-		DistanceKm float64 `json:"distanceKm"`
-	}
-	var result []RideRow
+	var result []adminRideRow
 	for _, r := range rides {
 		// Use live count from bookings instead of the potentially stale seatsBooked field
 		liveBooked := bookedSeatCount[r.ID]
-		result = append(result, RideRow{ID: r.ID.Hex(), Driver: r.DriverName, Route: r.Pickup + " → " + r.Dropoff, Date: r.Date, Time: r.DepartureTime, Seats: r.SeatsTotal, Booked: liveBooked, Price: r.PricePerSeat, Status: r.Status, DistanceKm: r.TotalDistanceM / 1000})
+		result = append(result, adminRideRow{ID: r.ID.Hex(), Driver: r.DriverName, Route: r.Pickup + " → " + r.Dropoff, Date: r.Date, Time: r.DepartureTime, Seats: r.SeatsTotal, Booked: liveBooked, Price: r.PricePerSeat, Status: r.Status, DistanceKm: r.TotalDistanceM / 1000})
 	}
 	if result == nil {
-		result = []RideRow{}
+		result = []adminRideRow{}
 	}
 	c.JSON(http.StatusOK, result)
 }
@@ -1724,6 +1932,16 @@ func bsonInt32Val(v interface{}) int32 {
 	}
 }
 
+type adminRouteRow struct {
+	ID            string  `json:"id"`
+	Route         string  `json:"route"`
+	Bookings      int32   `json:"bookings"`
+	Cancellations int32   `json:"cancellations"`
+	TopDriver     string  `json:"topDriver"`
+	AvgPrice      float64 `json:"avgPrice"`
+	Status        string  `json:"status"`
+}
+
 func AdminRoutesAnalytics(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
@@ -1731,6 +1949,11 @@ func AdminRoutesAnalytics(c *gin.Context) {
 	if ridesCol == nil {
 		return
 	}
+	searchQuery, okQuery := parseAdminSearchQuery(c)
+	if !okQuery {
+		return
+	}
+
 	limit, offset := parseQueryPagination(c, 100, 200, 5000)
 
 	pipeline := mongo.Pipeline{
@@ -1743,10 +1966,14 @@ func AdminRoutesAnalytics(c *gin.Context) {
 		}}},
 		{{Key: "$sort", Value: bson.D{{Key: "totalRides", Value: -1}}}},
 	}
-	if offset > 0 {
-		pipeline = append(pipeline, bson.D{{Key: "$skip", Value: offset}})
+	if searchQuery != "" {
+		pipeline = append(pipeline, bson.D{{Key: "$limit", Value: adminSearchScanLimit}})
+	} else {
+		if offset > 0 {
+			pipeline = append(pipeline, bson.D{{Key: "$skip", Value: offset}})
+		}
+		pipeline = append(pipeline, bson.D{{Key: "$limit", Value: limit}})
 	}
-	pipeline = append(pipeline, bson.D{{Key: "$limit", Value: limit}})
 
 	cursor, err := ridesCol.Aggregate(ctx, pipeline)
 	if err != nil {
@@ -1758,16 +1985,7 @@ func AdminRoutesAnalytics(c *gin.Context) {
 		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse route analytics"})
 		return
 	}
-	type RouteRow struct {
-		ID            string  `json:"id"`
-		Route         string  `json:"route"`
-		Bookings      int32   `json:"bookings"`
-		Cancellations int32   `json:"cancellations"`
-		TopDriver     string  `json:"topDriver"`
-		AvgPrice      float64 `json:"avgPrice"`
-		Status        string  `json:"status"`
-	}
-	var result []RouteRow
+	var result []adminRouteRow
 	for _, r := range raw {
 		idMap, ok := r["_id"].(primitive.M)
 		if !ok {
@@ -1780,7 +1998,7 @@ func AdminRoutesAnalytics(c *gin.Context) {
 		topDriver, _ := r["topDriver"].(string)
 		avgPrice, _ := r["avgPrice"].(float64)
 
-		result = append(result, RouteRow{
+		result = append(result, adminRouteRow{
 			ID:            "RT-" + primitive.NewObjectID().Hex()[:4],
 			Route:         pickup + " ⇄ " + dropoff,
 			Bookings:      totalRides,
@@ -1790,8 +2008,14 @@ func AdminRoutesAnalytics(c *gin.Context) {
 			Status:        "Active",
 		})
 	}
+	if searchQuery != "" {
+		result = filterAndSortByAdminQuery(result, searchQuery, func(row adminRouteRow) []string {
+			return []string{row.ID, row.Route, row.TopDriver, row.Status}
+		})
+		result = paginateAdminSlice(result, limit, offset)
+	}
 	if result == nil {
-		result = []RouteRow{}
+		result = []adminRouteRow{}
 	}
 	c.JSON(http.StatusOK, result)
 }
