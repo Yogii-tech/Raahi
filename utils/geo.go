@@ -10,12 +10,56 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"raahi-backend/models"
 )
+
+// ExternalLocationRecord represents a place resolved from an external geocoding provider
+// (e.g. Nominatim) that can be written through to search indexes asynchronously.
+type ExternalLocationRecord struct {
+	PlaceID     string
+	Name        string
+	DisplayName string
+	PlaceType   string
+	Lat         float64
+	Lon         float64
+	Source      string
+}
+
+var (
+	locationSyncHookMu sync.RWMutex
+	locationSyncHook   func(context.Context, []ExternalLocationRecord)
+)
+
+// RegisterLocationSyncHook registers a callback invoked asynchronously when external
+// geocoding or location search discovers fresh places.
+func RegisterLocationSyncHook(fn func(context.Context, []ExternalLocationRecord)) {
+	locationSyncHookMu.Lock()
+	locationSyncHook = fn
+	locationSyncHookMu.Unlock()
+}
+
+func notifyLocationSyncHook(records []ExternalLocationRecord) {
+	if len(records) == 0 {
+		return
+	}
+	locationSyncHookMu.RLock()
+	hook := locationSyncHook
+	locationSyncHookMu.RUnlock()
+	if hook == nil {
+		return
+	}
+	copied := append([]ExternalLocationRecord(nil), records...)
+	SubmitBackgroundTask(func(bgCtx context.Context) {
+		ctx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
+		defer cancel()
+		hook(ctx, copied)
+	})
+}
 
 var (
 	nominatimBaseURL = "https://nominatim.openstreetmap.org"
@@ -234,21 +278,62 @@ func fetchReverseGeocodeUncached(ctx context.Context, lat, lon float64) (string,
 	}
 
 	if result.Address.Village != "" {
+		notifyLocationSyncHook([]ExternalLocationRecord{{
+			Name:        result.Address.Village,
+			DisplayName: result.DisplayName,
+			PlaceType:   "village",
+			Lat:         lat,
+			Lon:         lon,
+			Source:      "nominatim_reverse",
+		}})
 		return result.Address.Village, nil
 	}
 	if result.Address.Town != "" {
+		notifyLocationSyncHook([]ExternalLocationRecord{{
+			Name:        result.Address.Town,
+			DisplayName: result.DisplayName,
+			PlaceType:   "town",
+			Lat:         lat,
+			Lon:         lon,
+			Source:      "nominatim_reverse",
+		}})
 		return result.Address.Town, nil
 	}
 	if result.Address.City != "" {
+		notifyLocationSyncHook([]ExternalLocationRecord{{
+			Name:        result.Address.City,
+			DisplayName: result.DisplayName,
+			PlaceType:   "city",
+			Lat:         lat,
+			Lon:         lon,
+			Source:      "nominatim_reverse",
+		}})
 		return result.Address.City, nil
 	}
 	if result.Address.Suburb != "" {
+		notifyLocationSyncHook([]ExternalLocationRecord{{
+			Name:        result.Address.Suburb,
+			DisplayName: result.DisplayName,
+			PlaceType:   "suburb",
+			Lat:         lat,
+			Lon:         lon,
+			Source:      "nominatim_reverse",
+		}})
 		return result.Address.Suburb, nil
 	}
 
 	parts := strings.Split(result.DisplayName, ",")
 	if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
-		return strings.TrimSpace(parts[0]), nil
+		name := strings.TrimSpace(parts[0])
+		notifyLocationSyncHook([]ExternalLocationRecord{{
+			Name:        name,
+			DisplayName: result.DisplayName,
+			PlaceType:   "place",
+			Lat:         lat,
+			Lon:         lon,
+			Source:      "nominatim_reverse",
+		}})
+		return name, nil
 	}
 
 	return "Unknown Stop", nil
@@ -386,6 +471,20 @@ func fetchGeocodeUncached(ctx context.Context, location string, depth int) (floa
 		return 0, 0, fmt.Errorf("invalid longitude from geocoder: %q", results[bestMatchIdx].Lon)
 	}
 
+	best := results[bestMatchIdx]
+	primaryName := strings.TrimSpace(strings.Split(best.DisplayName, ",")[0])
+	if primaryName == "" {
+		primaryName = strings.TrimSpace(location)
+	}
+	notifyLocationSyncHook([]ExternalLocationRecord{{
+		Name:        primaryName,
+		DisplayName: best.DisplayName,
+		PlaceType:   best.Type,
+		Lat:         lat,
+		Lon:         lon,
+		Source:      "nominatim_geocode",
+	}})
+
 	return lat, lon, nil
 }
 
@@ -445,23 +544,42 @@ func fetchSearchLocationsUncached(ctx context.Context, query string) ([]map[stri
 		results = []map[string]interface{}{}
 	}
 
+	var syncRecords []ExternalLocationRecord
 	for _, res := range results {
 		latStr, okLat := res["lat"].(string)
 		lonStr, okLon := res["lon"].(string)
 		displayStr, okDisp := res["display_name"].(string)
 		if okLat && okLon && okDisp {
 			var lat, lon float64
-			if _, errLat := fmt.Sscanf(latStr, "%f", &lat); errLat == nil {
-				if _, errLon := fmt.Sscanf(lonStr, "%f", &lon); errLon == nil {
+			if parsedLat, errLat := strconv.ParseFloat(strings.TrimSpace(latStr), 64); errLat == nil {
+				if parsedLon, errLon := strconv.ParseFloat(strings.TrimSpace(lonStr), 64); errLon == nil {
+					lat, lon = parsedLat, parsedLon
 					CacheGeocode(displayStr, lat, lon)
 					parts := strings.Split(displayStr, ",")
-					if len(parts) > 0 {
-						CacheGeocode(parts[0], lat, lon)
+					primaryName := strings.TrimSpace(displayStr)
+					if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+						primaryName = strings.TrimSpace(parts[0])
+						CacheGeocode(primaryName, lat, lon)
 					}
+					placeType, _ := res["type"].(string)
+					placeID := ""
+					if rawID, hasID := res["place_id"]; hasID && rawID != nil {
+						placeID = fmt.Sprintf("%v", rawID)
+					}
+					syncRecords = append(syncRecords, ExternalLocationRecord{
+						PlaceID:     placeID,
+						Name:        primaryName,
+						DisplayName: displayStr,
+						PlaceType:   placeType,
+						Lat:         lat,
+						Lon:         lon,
+						Source:      "nominatim",
+					})
 				}
 			}
 		}
 	}
+	notifyLocationSyncHook(syncRecords)
 
 	return results, nil
 }

@@ -88,10 +88,10 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	location := api.Group("/location")
-	location.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(30, 1*time.Minute, "location"))
+	location.Use(middleware.AuthMiddleware())
 	{
-		location.GET("/landmarks", controllers.GetNearbyLandmarks)
-		location.GET("/search", controllers.SearchLocations)
+		location.GET("/landmarks", middleware.GlobalRateLimiter(30, 1*time.Minute, "location"), controllers.GetNearbyLandmarks)
+		location.GET("/search", middleware.GlobalRateLimiter(120, 1*time.Minute, "location_search"), controllers.SearchLocations)
 	}
 
 	// A driver registration needs 4-5 documents; allow retries/re-picks without hitting the limit.
@@ -134,5 +134,6 @@ func RegisterRoutes(r *gin.Engine) {
 		admin.POST("/users/cleanup-incomplete", controllers.AdminCleanupIncompleteUsers)
 		admin.GET("/reports/:type", controllers.AdminReports)
 		admin.GET("/reviews/driver/:driverId", controllers.GetDriverReviews)
+		admin.POST("/location/reindex", controllers.AdminReindexLocations)
 	}
 }

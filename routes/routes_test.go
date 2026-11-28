@@ -46,4 +46,22 @@ func TestHealthAndReadyEndpoints(t *testing.T) {
 			t.Fatalf("GET /ready status = %d, want 503 (%s)", w.Code, w.Body.String())
 		}
 	})
+
+	t.Run("location search and admin reindex routes are registered behind AuthMiddleware", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/location/search?q=bageshwar"},
+			{http.MethodGet, "/api/location/landmarks?lat=29.8&lon=79.7"},
+			{http.MethodPost, "/api/admin/location/reindex"},
+		} {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s status = %d, want 401 (unauthenticated)", tc.method, tc.path, w.Code)
+			}
+		}
+	})
 }

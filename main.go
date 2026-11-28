@@ -22,6 +22,7 @@ import (
 	"raahi-backend/config"
 	"raahi-backend/controllers"
 	"raahi-backend/routes"
+	"raahi-backend/services"
 	"raahi-backend/utils"
 
 	"github.com/getsentry/sentry-go"
@@ -70,6 +71,7 @@ func main() {
 	controllers.InitializeChatCollection()
 	controllers.InitializeNotificationCollection()
 	controllers.InitializeReviewCollection()
+	services.InitializeLocationSearch()
 	if err := controllers.InitializeStorage(); err != nil {
 		if !isDev {
 			log.Fatalf("FATAL: Storage initialization failed in non-development environment (APP_ENV=%q): %v", appEnv, err)

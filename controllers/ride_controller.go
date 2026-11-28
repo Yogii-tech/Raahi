@@ -16,6 +16,7 @@ import (
 
 	"raahi-backend/config"
 	"raahi-backend/models"
+	"raahi-backend/services"
 	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
@@ -337,6 +338,7 @@ func CreateRide(c *gin.Context) {
 
 	sendRetiredRideNotices(retiredNotices)
 	notifyAdminsForRetiredBookings(retiredNotices, "driver posted a replacement ride")
+	services.IndexRideLocationsAsync(ride, pLat, pLon, pErr == nil, dLat, dLon, dErr == nil)
 
 	driverLabel := strings.TrimSpace(driver.Name)
 	if driverLabel == "" {
@@ -1794,6 +1796,7 @@ func SaveRecentRide(c *gin.Context) {
 		return
 	}
 
+	services.IndexRecentRouteAsync(body.Pickup, body.Dropoff, body.RideType)
 	c.JSON(http.StatusCreated, gin.H{"message": "Recent ride saved"})
 }
 
