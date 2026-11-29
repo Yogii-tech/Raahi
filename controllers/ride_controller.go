@@ -2,11 +2,13 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -242,24 +244,27 @@ func CreateRide(c *gin.Context) {
 	}
 
 	ride := models.Ride{
-		DriverID:        userId,
-		DriverName:      driver.Name,
-		Pickup:          body.Pickup,
-		Dropoff:         body.Dropoff,
-		Route:           route,
-		RouteCoords:     routeCoords,
-		TotalDistanceM:  totalDistM,
-		DiscoveredStops: discoveredStops,
-		VehicleModel:    body.VehicleModel,
-		VehicleNumber:   body.VehicleNumber,
-		DepartureTime:   body.DepartureTime,
-		Date:            body.Date,
-		SeatsTotal:      body.SeatsTotal,
-		SeatsBooked:     0,
-		PricePerSeat:    body.PricePerSeat,
-		Status:          string(models.RideStatusAvailable),
-		CreatedAt:       time.Now(),
+		DriverID:           userId,
+		DriverName:         driver.Name,
+		Pickup:             body.Pickup,
+		Dropoff:            body.Dropoff,
+		Route:              route,
+		RouteCoords:        routeCoords,
+		TotalDistanceM:     totalDistM,
+		DiscoveredStops:    discoveredStops,
+		VehicleModel:       body.VehicleModel,
+		VehicleNumber:      body.VehicleNumber,
+		DepartureTime:      body.DepartureTime,
+		Date:               body.Date,
+		SeatsTotal:         body.SeatsTotal,
+		SeatsBooked:        0,
+		TakenSeats:         []int{},
+		ManualBlockedSeats: []int{},
+		PricePerSeat:       body.PricePerSeat,
+		Status:             string(models.RideStatusAvailable),
+		CreatedAt:          time.Now(),
 	}
+	normalizeRideSlices(&ride)
 
 	insCtx, insCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer insCancel()
@@ -420,6 +425,49 @@ func getTakenSeats(ctx context.Context, ride models.Ride, searchPickup, searchDr
 		return []int{}
 	}
 	return taken
+}
+
+// normalizeRideSlices ensures non-omitempty array fields on Ride serialize as [] instead of null.
+func normalizeRideSlices(r *models.Ride) {
+	if r == nil {
+		return
+	}
+	if r.Route == nil {
+		r.Route = []string{}
+	}
+	if r.TakenSeats == nil {
+		r.TakenSeats = []int{}
+	}
+	if r.ManualBlockedSeats == nil {
+		r.ManualBlockedSeats = []int{}
+	}
+}
+
+// collectBookingSeats returns the sorted, deduplicated non-nil slice of seat indices
+// from non-parcel bookings matching the requested statuses (or all when statuses is empty).
+func collectBookingSeats(bookings []models.Booking, statuses ...models.BookingStatus) []int {
+	statusSet := make(map[string]bool, len(statuses))
+	for _, st := range statuses {
+		statusSet[string(st)] = true
+	}
+	seatMap := make(map[int]bool)
+	for _, b := range bookings {
+		if b.Type == "parcel" {
+			continue
+		}
+		if len(statusSet) > 0 && !statusSet[b.Status] {
+			continue
+		}
+		for _, s := range b.SeatLayout {
+			seatMap[s] = true
+		}
+	}
+	seats := make([]int, 0, len(seatMap))
+	for s := range seatMap {
+		seats = append(seats, s)
+	}
+	sort.Ints(seats)
+	return seats
 }
 
 // computeTakenSeatsFromBookings computes the deduplicated taken seats for a ride
@@ -842,6 +890,7 @@ func GetAvailableRides(c *gin.Context) {
 	for _, cand := range candidates {
 		ride := cand.ride
 		ride.TakenSeats = computeTakenSeatsFromBookings(ride, bookingsByRide[ride.ID], cand.matchedPickup, cand.matchedDropoff)
+		normalizeRideSlices(&ride)
 		if len(ride.TakenSeats) >= ride.SeatsTotal {
 			continue
 		}
@@ -918,6 +967,7 @@ func GetRideDetails(c *gin.Context) {
 	}
 
 	response.TakenSeats = getTakenSeats(dbCtx, ride, segPickup, segDropoff)
+	normalizeRideSlices(&response.Ride)
 	c.JSON(http.StatusOK, response)
 }
 
@@ -1229,6 +1279,19 @@ func GetDriverRequests(c *gin.Context) {
 		return
 	}
 
+	activeBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rides))
+	for _, b := range bookings {
+		if b.Status == string(models.BookingStatusPending) || b.Status == string(models.BookingStatusAccepted) {
+			activeBookingsByRide[b.RideID] = append(activeBookingsByRide[b.RideID], b)
+		}
+	}
+	for id, ride := range rideMap {
+		ride.TakenSeats = computeTakenSeatsFromBookings(ride, activeBookingsByRide[id], "", "")
+		ride.SeatsBooked = len(ride.TakenSeats)
+		normalizeRideSlices(&ride)
+		rideMap[id] = ride
+	}
+
 	// Enrich each booking with passenger name, phone, and ride details
 	type EnrichedBooking struct {
 		models.Booking
@@ -1264,8 +1327,12 @@ func GetDriverRequests(c *gin.Context) {
 
 	var enriched []EnrichedBooking
 	for _, b := range bookings {
+		if b.SeatLayout == nil {
+			b.SeatLayout = []int{}
+		}
 		passenger := passengerMap[b.PassengerID]
 		ride := rideMap[b.RideID]
+		normalizeRideSlices(&ride)
 		enriched = append(enriched, EnrichedBooking{
 			Booking:        b,
 			PassengerName:  passenger.Name,
@@ -1369,6 +1436,10 @@ func GetPassengerBookings(c *gin.Context) {
 			// Populate real-time taken seats for THIS booking's segment
 			ride.TakenSeats = computeTakenSeatsFromBookings(ride, bookingsByRide[ride.ID], res.Booking.Pickup, res.Booking.Dropoff)
 			driverPhone = driverPhones[ride.DriverID]
+		}
+		normalizeRideSlices(&ride)
+		if res.Booking.SeatLayout == nil {
+			res.Booking.SeatLayout = []int{}
 		}
 		response = append(response, BookingResponse{
 			Booking:     res.Booking,
@@ -1736,7 +1807,9 @@ func GetRecentRides(c *gin.Context) {
 		// Enrich rides with bookings and takenSeats for driver view
 		type EnrichedDriverRide struct {
 			models.Ride
-			Bookings []models.Booking `json:"bookings"`
+			Bookings       []models.Booking `json:"bookings"`
+			PendingSeats   []int            `json:"pendingSeats"`
+			CompletedSeats []int            `json:"completedSeats"`
 		}
 
 		// PERF: Fetch all bookings across all driver rides in ONE query instead of 2*N queries.
@@ -1746,15 +1819,26 @@ func GetRecentRides(c *gin.Context) {
 		}
 		allBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
 		activeBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
+		pendingBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
+		completedBookingsByRide := make(map[primitive.ObjectID][]models.Booking, len(rideIDs))
 		if len(rideIDs) > 0 {
 			bCursor, bErr := bookingCollection.Find(dbCtx, bson.M{"rideId": bson.M{"$in": rideIDs}})
 			if bErr == nil && bCursor != nil {
 				var allBookings []models.Booking
 				if bCursor.All(dbCtx, &allBookings) == nil {
 					for _, b := range allBookings {
+						if b.SeatLayout == nil {
+							b.SeatLayout = []int{}
+						}
 						allBookingsByRide[b.RideID] = append(allBookingsByRide[b.RideID], b)
-						if b.Status == "pending" || b.Status == "accepted" {
+						switch b.Status {
+						case string(models.BookingStatusPending):
 							activeBookingsByRide[b.RideID] = append(activeBookingsByRide[b.RideID], b)
+							pendingBookingsByRide[b.RideID] = append(pendingBookingsByRide[b.RideID], b)
+						case string(models.BookingStatusAccepted):
+							activeBookingsByRide[b.RideID] = append(activeBookingsByRide[b.RideID], b)
+						case string(models.BookingStatusCompleted):
+							completedBookingsByRide[b.RideID] = append(completedBookingsByRide[b.RideID], b)
 						}
 					}
 				}
@@ -1766,6 +1850,7 @@ func GetRecentRides(c *gin.Context) {
 		for _, r := range rides {
 			r.TakenSeats = computeTakenSeatsFromBookings(r, activeBookingsByRide[r.ID], "", "")
 			r.SeatsBooked = len(r.TakenSeats)
+			normalizeRideSlices(&r)
 
 			rideBookings := allBookingsByRide[r.ID]
 			if rideBookings == nil {
@@ -1773,8 +1858,10 @@ func GetRecentRides(c *gin.Context) {
 			}
 
 			enrichedRides = append(enrichedRides, EnrichedDriverRide{
-				Ride:     r,
-				Bookings: rideBookings,
+				Ride:           r,
+				Bookings:       rideBookings,
+				PendingSeats:   collectBookingSeats(pendingBookingsByRide[r.ID]),
+				CompletedSeats: collectBookingSeats(completedBookingsByRide[r.ID]),
 			})
 		}
 
@@ -2118,7 +2205,12 @@ func ToggleBlockSeat(c *gin.Context) {
 	var ride models.Ride
 	err = rideCollection.FindOne(dbCtx, bson.M{"_id": rideId}).Decode(&ride)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
+			return
+		}
+		log.Printf("[ToggleBlockSeat] Failed to load ride %s: %v", rideId.Hex(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load ride"})
 		return
 	}
 
@@ -2134,6 +2226,26 @@ func ToggleBlockSeat(c *gin.Context) {
 	if body.SeatIndex < 1 || body.SeatIndex > ride.SeatsTotal {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid seat index"})
 		return
+	}
+
+	// Heal legacy rides created with manualBlockedSeats: null or missing so $addToSet/$pull can apply.
+	if ride.ManualBlockedSeats == nil {
+		if _, healErr := rideCollection.UpdateOne(
+			dbCtx,
+			bson.M{
+				"_id": rideId,
+				"$or": []bson.M{
+					{"manualBlockedSeats": bson.M{"$type": "null"}},
+					{"manualBlockedSeats": bson.M{"$exists": false}},
+				},
+			},
+			bson.M{"$set": bson.M{"manualBlockedSeats": []int{}}},
+		); healErr != nil {
+			log.Printf("[ToggleBlockSeat] Failed to heal null manualBlockedSeats for ride %s: %v", rideId.Hex(), healErr)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update seat block"})
+			return
+		}
+		ride.ManualBlockedSeats = []int{}
 	}
 
 	isBlocked := false
@@ -2158,13 +2270,14 @@ func ToggleBlockSeat(c *gin.Context) {
 			options.FindOneAndUpdate().SetReturnDocument(options.After),
 		).Decode(&updatedRide)
 		if err != nil {
-			if err == mongo.ErrNoDocuments {
+			if errors.Is(err, mongo.ErrNoDocuments) {
 				var latest models.Ride
 				if findErr := rideCollection.FindOne(dbCtx, bson.M{"_id": rideId}).Decode(&latest); findErr == nil {
 					if latest.Status != string(models.RideStatusAvailable) {
 						c.JSON(http.StatusConflict, gin.H{"error": "Seats can only be blocked or unblocked on available rides"})
 						return
 					}
+					normalizeRideSlices(&latest)
 					c.JSON(http.StatusOK, gin.H{
 						"message":            "Seat status updated",
 						"manualBlockedSeats": latest.ManualBlockedSeats,
@@ -2172,6 +2285,7 @@ func ToggleBlockSeat(c *gin.Context) {
 					return
 				}
 			}
+			log.Printf("[ToggleBlockSeat] FindOneAndUpdate ($pull seat %d) failed for ride %s: %v", body.SeatIndex, rideId.Hex(), err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update seat block"})
 			return
 		}
@@ -2184,6 +2298,7 @@ func ToggleBlockSeat(c *gin.Context) {
 		}
 		bookedCount, countErr := bookingCollection.CountDocuments(dbCtx, activeBookingFilter)
 		if countErr != nil {
+			log.Printf("[ToggleBlockSeat] Failed to count active bookings for ride %s seat %d: %v", rideId.Hex(), body.SeatIndex, countErr)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to check seat bookings"})
 			return
 		}
@@ -2204,13 +2319,14 @@ func ToggleBlockSeat(c *gin.Context) {
 			options.FindOneAndUpdate().SetReturnDocument(options.After),
 		).Decode(&updatedRide)
 		if err != nil {
-			if err == mongo.ErrNoDocuments {
+			if errors.Is(err, mongo.ErrNoDocuments) {
 				var latest models.Ride
 				if findErr := rideCollection.FindOne(dbCtx, bson.M{"_id": rideId}).Decode(&latest); findErr == nil {
 					if latest.Status != string(models.RideStatusAvailable) {
 						c.JSON(http.StatusConflict, gin.H{"error": "Seats can only be blocked or unblocked on available rides"})
 						return
 					}
+					normalizeRideSlices(&latest)
 					c.JSON(http.StatusOK, gin.H{
 						"message":            "Seat status updated",
 						"manualBlockedSeats": latest.ManualBlockedSeats,
@@ -2218,6 +2334,7 @@ func ToggleBlockSeat(c *gin.Context) {
 					return
 				}
 			}
+			log.Printf("[ToggleBlockSeat] FindOneAndUpdate ($addToSet seat %d) failed for ride %s: %v", body.SeatIndex, rideId.Hex(), err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update seat block"})
 			return
 		}
@@ -2229,6 +2346,7 @@ func ToggleBlockSeat(c *gin.Context) {
 			_, _ = rideCollection.UpdateOne(rbCtx, bson.M{"_id": rideId}, bson.M{"$pull": bson.M{"manualBlockedSeats": body.SeatIndex}})
 			rbCancel()
 			if postErr != nil {
+				log.Printf("[ToggleBlockSeat] Post-block booking check failed for ride %s seat %d: %v", rideId.Hex(), body.SeatIndex, postErr)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to confirm seat block"})
 				return
 			}
@@ -2237,9 +2355,7 @@ func ToggleBlockSeat(c *gin.Context) {
 		}
 	}
 
-	if updatedRide.ManualBlockedSeats == nil {
-		updatedRide.ManualBlockedSeats = []int{}
-	}
+	normalizeRideSlices(&updatedRide)
 	c.JSON(http.StatusOK, gin.H{
 		"message":            "Seat status updated",
 		"manualBlockedSeats": updatedRide.ManualBlockedSeats,
