@@ -1,16 +1,15 @@
 package controllers
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"log"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"raahi-backend/services"
 	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +20,77 @@ func isValidGeoCoordinate(lat, lon float64) bool {
 		return false
 	}
 	return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180
+}
+
+func normalizeSearchField(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pickup":
+		return "pickup"
+	case "dropoff", "drop":
+		return "dropoff"
+	case "landmark", "landmarks":
+		return "landmark"
+	default:
+		return ""
+	}
+}
+
+func normalizeSearchRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "driver":
+		return "driver"
+	case "passenger", "rider":
+		return "passenger"
+	case "parceller", "sender":
+		return "parceller"
+	case "user":
+		return "user"
+	default:
+		return ""
+	}
+}
+
+func parseLocationSearchLimit(raw string) int {
+	const (
+		defaultLimit = 8
+		maxLimit     = 20
+	)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultLimit
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return defaultLimit
+	}
+	if parsed < 1 {
+		return 1
+	}
+	if parsed > maxLimit {
+		return maxLimit
+	}
+	return parsed
+}
+
+func parseOptionalGeoBias(c *gin.Context) (lat, lng float64, hasGeo bool, errMsg string) {
+	latStr := strings.TrimSpace(c.Query("lat"))
+	lngStr := strings.TrimSpace(c.Query("lng"))
+	if lngStr == "" {
+		lngStr = strings.TrimSpace(c.Query("lon"))
+	}
+	if latStr == "" && lngStr == "" {
+		return 0, 0, false, ""
+	}
+	if latStr == "" || lngStr == "" {
+		return 0, 0, false, "Both lat and lng parameters are required together"
+	}
+
+	parsedLat, errLat := strconv.ParseFloat(latStr, 64)
+	parsedLng, errLng := strconv.ParseFloat(lngStr, 64)
+	if errLat != nil || errLng != nil || !isValidGeoCoordinate(parsedLat, parsedLng) {
+		return 0, 0, false, "Invalid lat/lng parameters"
+	}
+	return parsedLat, parsedLng, true, ""
 }
 
 func GetNearbyLandmarks(c *gin.Context) {
@@ -35,7 +105,7 @@ func GetNearbyLandmarks(c *gin.Context) {
 		return
 	}
 
-	landmarks, err := utils.GetNearbyLandmarks(lat, lon)
+	landmarks, err := utils.GetNearbyLandmarksContext(c.Request.Context(), lat, lon)
 	if err != nil {
 		log.Printf("❌ Failed to fetch landmarks from Overpass: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch nearby landmarks"})
@@ -50,7 +120,7 @@ func GetNearbyLandmarks(c *gin.Context) {
 }
 
 func SearchLocations(c *gin.Context) {
-	query := c.Query("q")
+	query := strings.TrimSpace(c.Query("q"))
 	if query == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Query parameter 'q' is required"})
 		return
@@ -62,47 +132,54 @@ func SearchLocations(c *gin.Context) {
 		return
 	}
 
-	// SECURITY: Use url.QueryEscape to prevent URL injection
-	searchURL := "https://nominatim.openstreetmap.org/search?format=json&limit=8&q=" + url.QueryEscape(query)
+	lat, lng, hasGeo, geoErr := parseOptionalGeoBias(c)
+	if geoErr != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": geoErr})
+		return
+	}
 
-	req, _ := http.NewRequest("GET", searchURL, nil)
-	req.Header.Set("User-Agent", "RaahiApp/1.0 (contact@raahi.com)")
+	req := services.LocationSearchRequest{
+		Query:  query,
+		Field:  normalizeSearchField(c.Query("field")),
+		Role:   normalizeSearchRole(c.Query("role")),
+		Lat:    lat,
+		Lng:    lng,
+		HasGeo: hasGeo,
+		Limit:  parseLocationSearchLimit(c.Query("limit")),
+	}
 
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
+	svc := services.GetLocationSearchService()
+	resp, err := svc.Search(c.Request.Context(), req)
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Geocoding service unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Location search service unavailable"})
 		return
 	}
-	defer resp.Body.Close()
+	if resp.Results == nil {
+		resp.Results = []services.LocationSearchResult{}
+	}
 
-	var results []map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse geocoding results"})
+	if strings.EqualFold(strings.TrimSpace(c.Query("format")), "legacy") {
+		c.JSON(http.StatusOK, resp.Results)
 		return
 	}
 
-	// Cache geography coordinate results to prevent subsequent slow Nominatim api duplicate queries
-	for _, res := range results {
-		latStr, okLat := res["lat"].(string)
-		lonStr, okLon := res["lon"].(string)
-		displayStr, okDisp := res["display_name"].(string)
-		if okLat && okLon && okDisp {
-			var lat, lon float64
-			if _, errLat := fmt.Sscanf(latStr, "%f", &lat); errLat == nil {
-				if _, errLon := fmt.Sscanf(lonStr, "%f", &lon); errLon == nil {
-					// Cache full display name
-					utils.CacheGeocode(displayStr, lat, lon)
+	c.JSON(http.StatusOK, resp)
+}
 
-					// Cache first element of display name (e.g. "Haldwani")
-					parts := strings.Split(displayStr, ",")
-					if len(parts) > 0 {
-						utils.CacheGeocode(parts[0], lat, lon)
-					}
-				}
-			}
-		}
+// AdminReindexLocations triggers an on-demand MongoDB-to-Elasticsearch/catalog backfill.
+func AdminReindexLocations(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
+	defer cancel()
+
+	stats, err := services.GetLocationSearchService().BackfillFromMongo(ctx)
+	if err != nil {
+		log.Printf("❌ AdminReindexLocations failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to reindex locations"})
+		return
 	}
 
-	c.JSON(http.StatusOK, results)
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Location index synchronized",
+		"stats":   stats,
+	})
 }

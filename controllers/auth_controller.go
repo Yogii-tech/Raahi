@@ -4,15 +4,16 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"raahi-backend/config"
+	"raahi-backend/middleware"
 	"raahi-backend/models"
 	"raahi-backend/utils"
 
@@ -20,12 +21,12 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var (
 	userCollection *mongo.Collection
-	authRateMu     sync.Mutex
-	authRateStore  = make(map[string][]time.Time)
+	authRateStore  = middleware.NewShardedRateStore(1024)
 )
 
 const authRateMaxWindow = 15 * time.Minute
@@ -42,56 +43,131 @@ func init() {
 
 // cleanupAuthRateStore evicts expired timestamps and deletes empty buckets from authRateStore.
 func cleanupAuthRateStore(cutoff time.Time) {
-	authRateMu.Lock()
-	defer authRateMu.Unlock()
-
-	for k, entries := range authRateStore {
-		var active []time.Time
-		for _, t := range entries {
-			if t.After(cutoff) {
-				active = append(active, t)
-			}
-		}
-		if len(active) == 0 {
-			delete(authRateStore, k)
-		} else {
-			authRateStore[k] = active
-		}
-	}
+	now := cutoff.Add(authRateMaxWindow)
+	authRateStore.Cleanup(now, authRateMaxWindow)
 }
 
-// checkAuthActionRateLimit enforces an in-controller sliding-window rate limit
+// checkAuthActionRateLimit enforces a sharded sliding-window rate limit
 // for sensitive auth actions (e.g. PromoteAdmin, RefreshToken).
 func checkAuthActionRateLimit(key string, maxAttempts int, window time.Duration) bool {
-	now := time.Now()
-	cutoff := now.Add(-window)
-
-	authRateMu.Lock()
-	defer authRateMu.Unlock()
-
-	entries := authRateStore[key]
-	var active []time.Time
-	for _, t := range entries {
-		if t.After(cutoff) {
-			active = append(active, t)
-		}
-	}
-	if len(active) >= maxAttempts {
-		if len(active) == 0 {
-			delete(authRateStore, key)
-		} else {
-			authRateStore[key] = active
-		}
-		return false
-	}
-	active = append(active, now)
-	authRateStore[key] = active
-	return true
+	return authRateStore.Allow(key, maxAttempts, window, time.Now())
 }
 
 func InitializeAuthCollection() {
 	userCollection = config.Database.Collection("users")
 	StartIncompleteUserCleanupTask()
+}
+
+func getAuthUsersCollection() *mongo.Collection {
+	if userCollection != nil {
+		return userCollection
+	}
+	if config.Database != nil {
+		return config.Database.Collection("users")
+	}
+	return nil
+}
+
+// BuildIncompleteUserCleanupFilter builds the MongoDB filter for abandoned/incomplete
+// registrations older than cutoff, always excluding admin accounts.
+func BuildIncompleteUserCleanupFilter(cutoff time.Time) bson.M {
+	return bson.M{
+		"$and": []bson.M{
+			{"role": bson.M{"$ne": "admin"}},
+			{"submitted_at": bson.M{"$lt": cutoff}},
+			{
+				"$or": []bson.M{
+					{"name": ""},
+					{"name": bson.M{"$exists": false}},
+					{"role": ""},
+					{"role": bson.M{"$exists": false}},
+				},
+			},
+		},
+	}
+}
+
+func purgeIncompleteUsers(ctx context.Context, cutoff time.Time) (int64, error) {
+	if userCollection == nil {
+		return 0, errors.New("user collection is not initialized")
+	}
+
+	filter := BuildIncompleteUserCleanupFilter(cutoff)
+	cursor, err := userCollection.Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}).SetLimit(1000))
+	if err != nil {
+		return 0, err
+	}
+	defer cursor.Close(ctx)
+
+	var candidates []struct {
+		ID primitive.ObjectID `bson:"_id"`
+	}
+	if err := cursor.All(ctx, &candidates); err != nil {
+		return 0, err
+	}
+	if err := cursor.Err(); err != nil {
+		return 0, err
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+
+	candidateIDs := make([]primitive.ObjectID, len(candidates))
+	for i, cand := range candidates {
+		candidateIDs[i] = cand.ID
+	}
+
+	referenced := make(map[primitive.ObjectID]bool)
+	ridesCol := rideCollection
+	if ridesCol == nil && config.Database != nil {
+		ridesCol = config.Database.Collection("rides")
+	}
+	if ridesCol != nil {
+		driverIDs, err := ridesCol.Distinct(ctx, "driverId", bson.M{"driverId": bson.M{"$in": candidateIDs}})
+		if err != nil {
+			return 0, err
+		}
+		for _, v := range driverIDs {
+			if oid, ok := v.(primitive.ObjectID); ok {
+				referenced[oid] = true
+			}
+		}
+	}
+
+	bookingsCol := bookingCollection
+	if bookingsCol == nil && config.Database != nil {
+		bookingsCol = config.Database.Collection("bookings")
+	}
+	if bookingsCol != nil {
+		passengerIDs, err := bookingsCol.Distinct(ctx, "passengerId", bson.M{"passengerId": bson.M{"$in": candidateIDs}})
+		if err != nil {
+			return 0, err
+		}
+		for _, v := range passengerIDs {
+			if oid, ok := v.(primitive.ObjectID); ok {
+				referenced[oid] = true
+			}
+		}
+	}
+
+	var safeIDs []primitive.ObjectID
+	for _, id := range candidateIDs {
+		if !referenced[id] {
+			safeIDs = append(safeIDs, id)
+		}
+	}
+	if len(safeIDs) == 0 {
+		return 0, nil
+	}
+
+	res, err := userCollection.DeleteMany(ctx, bson.M{
+		"_id":  bson.M{"$in": safeIDs},
+		"role": bson.M{"$ne": "admin"},
+	})
+	if err != nil {
+		return 0, err
+	}
+	return res.DeletedCount, nil
 }
 
 func StartIncompleteUserCleanupTask() {
@@ -101,19 +177,11 @@ func StartIncompleteUserCleanupTask() {
 		for {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			cutoff := time.Now().Add(-24 * time.Hour)
-			filter := bson.M{
-				"$or": []bson.M{
-					{"name": "", "submitted_at": bson.M{"$lt": cutoff}},
-					{"name": bson.M{"$exists": false}, "submitted_at": bson.M{"$lt": cutoff}},
-					{"role": "", "submitted_at": bson.M{"$lt": cutoff}},
-					{"role": bson.M{"$exists": false}, "submitted_at": bson.M{"$lt": cutoff}},
-				},
-			}
-			res, err := userCollection.DeleteMany(ctx, filter)
+			deleted, err := purgeIncompleteUsers(ctx, cutoff)
 			if err != nil {
 				log.Printf("[BACKGROUND CLEANUP] Error deleting incomplete user records: %v", err)
-			} else if res.DeletedCount > 0 {
-				log.Printf("[BACKGROUND CLEANUP] Automatically purged %d abandoned/incomplete user registrations", res.DeletedCount)
+			} else if deleted > 0 {
+				log.Printf("[BACKGROUND CLEANUP] Automatically purged %d abandoned/incomplete user registrations", deleted)
 			}
 			cancel()
 
@@ -191,23 +259,57 @@ func VerifyFirebaseToken(c *gin.Context) {
 	}).Decode(&user)
 
 	if err != nil {
-		if err == mongo.ErrNoDocuments {
-			newUser := models.User{
-				ID:          primitive.NewObjectID(),
-				PhoneNumber: cleanPhone,
-				SubmittedAt: time.Now(),
-			}
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			now := time.Now()
+			newUserID := primitive.NewObjectID()
 			dbCtx2, cancel2 := context.WithTimeout(c.Request.Context(), 5*time.Second)
 			defer cancel2()
-			_, insertErr := userCollection.InsertOne(dbCtx2, newUser)
-			if insertErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create user record"})
-				return
+
+			upsertOpts := options.FindOneAndUpdate().
+				SetUpsert(true).
+				SetReturnDocument(options.After)
+			upsertErr := userCollection.FindOneAndUpdate(
+				dbCtx2,
+				bson.M{"phone_number": cleanPhone},
+				bson.M{
+					"$setOnInsert": models.User{
+						ID:          newUserID,
+						PhoneNumber: cleanPhone,
+						SubmittedAt: now,
+					},
+				},
+				upsertOpts,
+			).Decode(&user)
+
+			if upsertErr != nil {
+				// Handle duplicate key race condition on concurrent first login cleanly by re-fetching.
+				if mongo.IsDuplicateKeyError(upsertErr) {
+					dbCtx3, cancel3 := context.WithTimeout(c.Request.Context(), 5*time.Second)
+					defer cancel3()
+					if refetchErr := userCollection.FindOne(dbCtx3, bson.M{"phone_number": cleanPhone}).Decode(&user); refetchErr != nil {
+						c.JSON(config.DBErrorHTTPStatus(refetchErr), gin.H{"error": "Database query error"})
+						return
+					}
+				} else {
+					c.JSON(config.DBErrorHTTPStatus(upsertErr), gin.H{"error": "Failed to create user record"})
+					return
+				}
 			}
-			user = newUser
 		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Database query error"})
+			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Database query error"})
 			return
+		}
+	}
+
+	// Self-heal legacy admin accounts whose Name remained empty from older /promote-admin flows
+	if user.Role == "admin" && strings.TrimSpace(user.Name) == "" {
+		user.Name = "Admin"
+		if usersCol := getAuthUsersCollection(); usersCol != nil {
+			_, _ = usersCol.UpdateOne(
+				dbCtx,
+				bson.M{"_id": user.ID, "$or": []bson.M{{"name": ""}, {"name": bson.M{"$exists": false}}}},
+				bson.M{"$set": bson.M{"name": "Admin"}},
+			)
 		}
 	}
 
@@ -228,6 +330,152 @@ func VerifyFirebaseToken(c *gin.Context) {
 		"refresh_token": refreshToken,
 		"user":          user,
 	})
+}
+
+type promoteAdminDeps struct {
+	findUserByID        func(ctx context.Context, userID primitive.ObjectID) (models.User, error)
+	updateAndFetchAdmin func(ctx context.Context, userID primitive.ObjectID, setFields bson.M) (models.User, error)
+	generateJWT         func(userID primitive.ObjectID, tokenVersion int) (string, error)
+	generateRefresh     func(userID primitive.ObjectID, tokenVersion int) (string, error)
+	notifyNewAdmin      func(promoted models.User)
+}
+
+var defaultPromoteAdminDeps = func() promoteAdminDeps {
+	return promoteAdminDeps{
+		findUserByID: func(ctx context.Context, userID primitive.ObjectID) (models.User, error) {
+			usersCol := getAuthUsersCollection()
+			if usersCol == nil {
+				return models.User{}, errors.New("user collection is not initialized")
+			}
+			var existing models.User
+			err := usersCol.FindOne(ctx, bson.M{"_id": userID}).Decode(&existing)
+			return existing, err
+		},
+		updateAndFetchAdmin: func(ctx context.Context, userID primitive.ObjectID, setFields bson.M) (models.User, error) {
+			usersCol := getAuthUsersCollection()
+			if usersCol == nil {
+				return models.User{}, errors.New("user collection is not initialized")
+			}
+			var promoted models.User
+			err := usersCol.FindOneAndUpdate(
+				ctx,
+				bson.M{"_id": userID},
+				bson.M{"$set": setFields},
+				options.FindOneAndUpdate().SetReturnDocument(options.After),
+			).Decode(&promoted)
+			return promoted, err
+		},
+		generateJWT:     utils.GenerateJWT,
+		generateRefresh: utils.GenerateRefreshToken,
+		notifyNewAdmin: func(promoted models.User) {
+			actorLabel := strings.TrimSpace(promoted.Name)
+			if actorLabel == "" {
+				actorLabel = promoted.PhoneNumber
+			}
+			NotifyAdminsAsync(AdminNotificationInput{
+				Title:          "New Admin Promoted",
+				Message:        fmt.Sprintf("%s (%s) was granted admin access.", actorLabel, promoted.PhoneNumber),
+				Type:           models.NotifTypeAdminPromoted,
+				Category:       models.NotifCategorySystem,
+				TargetView:     models.AdminViewAdminUsers,
+				RelatedID:      promoted.ID.Hex(),
+				ExcludeAdminID: promoted.ID,
+				Metadata: map[string]string{
+					"userId":     promoted.ID.Hex(),
+					"actorName":  promoted.Name,
+					"actorPhone": promoted.PhoneNumber,
+					"role":       "admin",
+				},
+			})
+		},
+	}
+}
+
+func sanitizeOptionalAdminName(raw string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.ReplaceAll(clean, "<", "&lt;")
+	clean = strings.ReplaceAll(clean, ">", "&gt;")
+	if len(clean) > 100 {
+		clean = clean[:100]
+	}
+	if len(clean) < 2 {
+		return ""
+	}
+	return clean
+}
+
+type promoteAdminResult struct {
+	User         models.User
+	Token        string
+	RefreshToken string
+	StatusCode   int
+	ErrorMsg     string
+}
+
+func promoteUserToAdminSync(ctx context.Context, userId primitive.ObjectID, requestedName string, deps promoteAdminDeps) promoteAdminResult {
+	if deps.findUserByID == nil || deps.updateAndFetchAdmin == nil {
+		return promoteAdminResult{StatusCode: http.StatusServiceUnavailable, ErrorMsg: "Authentication service unavailable"}
+	}
+	if deps.generateJWT == nil {
+		deps.generateJWT = utils.GenerateJWT
+	}
+	if deps.generateRefresh == nil {
+		deps.generateRefresh = utils.GenerateRefreshToken
+	}
+
+	existing, err := deps.findUserByID(ctx, userId)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return promoteAdminResult{StatusCode: http.StatusNotFound, ErrorMsg: "User not found"}
+		}
+		return promoteAdminResult{StatusCode: config.DBErrorHTTPStatus(err), ErrorMsg: "Failed to load user account"}
+	}
+
+	wasAdmin := existing.Role == "admin"
+	setFields := bson.M{"role": "admin"}
+	if strings.TrimSpace(existing.Name) == "" {
+		// New phone accounts created during OTP verification start with an empty name;
+		// ensure promoted admin profiles carry a non-empty name for onboarding checks and alerts.
+		targetName := sanitizeOptionalAdminName(requestedName)
+		if targetName == "" {
+			targetName = "Admin"
+		}
+		setFields["name"] = targetName
+	}
+
+	promoted, err := deps.updateAndFetchAdmin(ctx, userId, setFields)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return promoteAdminResult{StatusCode: http.StatusNotFound, ErrorMsg: "User not found"}
+		}
+		return promoteAdminResult{StatusCode: config.DBErrorHTTPStatus(err), ErrorMsg: "Failed to promote user to admin"}
+	}
+	if strings.TrimSpace(promoted.Name) == "" {
+		if nameVal, ok := setFields["name"].(string); ok && nameVal != "" {
+			promoted.Name = nameVal
+		}
+	}
+	promoted.Role = "admin"
+
+	jwtToken, err := deps.generateJWT(promoted.ID, promoted.TokenVersion)
+	if err != nil {
+		return promoteAdminResult{StatusCode: http.StatusInternalServerError, ErrorMsg: "Failed to generate session token"}
+	}
+	refreshToken, err := deps.generateRefresh(promoted.ID, promoted.TokenVersion)
+	if err != nil {
+		return promoteAdminResult{StatusCode: http.StatusInternalServerError, ErrorMsg: "Failed to generate refresh token"}
+	}
+
+	if !wasAdmin && deps.notifyNewAdmin != nil {
+		deps.notifyNewAdmin(promoted)
+	}
+
+	return promoteAdminResult{
+		User:         promoted,
+		Token:        jwtToken,
+		RefreshToken: refreshToken,
+		StatusCode:   http.StatusOK,
+	}
 }
 
 func PromoteAdmin(c *gin.Context) {
@@ -253,8 +501,9 @@ func PromoteAdmin(c *gin.Context) {
 
 	var body struct {
 		SecretKey string `json:"secret_key"`
+		Name      string `json:"name"`
 	}
-	if err := c.BindJSON(&body); err != nil {
+	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid input"})
 		return
 	}
@@ -278,23 +527,26 @@ func PromoteAdmin(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	res, err := userCollection.UpdateOne(
-		dbCtx,
-		bson.M{"_id": userId},
-		bson.M{"$set": bson.M{"role": "admin"}},
-	)
-
-	if err != nil || res.MatchedCount == 0 {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to promote user to admin"})
+	res := promoteUserToAdminSync(dbCtx, userId, body.Name, defaultPromoteAdminDeps())
+	if res.StatusCode != http.StatusOK {
+		c.JSON(res.StatusCode, gin.H{"error": res.ErrorMsg})
 		return
 	}
+	middleware.InvalidateAuthUserCache(userId)
 
-	c.JSON(http.StatusOK, gin.H{"message": "Successfully promoted to admin"})
+	c.JSON(http.StatusOK, gin.H{
+		"message":       "Successfully promoted to admin",
+		"token":         res.Token,
+		"refresh_token": res.RefreshToken,
+		"user":          res.User,
+	})
 }
 
 func RefreshToken(c *gin.Context) {
-	// SECURITY: Rate-limit refresh token requests (max 30 per minute per IP)
-	if !checkAuthActionRateLimit("refresh:"+c.ClientIP(), 30, 1*time.Minute) {
+	clientIP := c.ClientIP()
+	// Generous shared-CGNAT IP ceiling prevents unauthenticated flooding while avoiding
+	// false throttling across distinct users sharing mobile carrier NAT IPs.
+	if !checkAuthActionRateLimit("refresh_ip:"+clientIP, 300, 1*time.Minute) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
 		return
 	}
@@ -320,25 +572,53 @@ func RefreshToken(c *gin.Context) {
 	}
 
 	if tokenStr == "" {
+		if !checkAuthActionRateLimit("refresh_invalid:"+clientIP, 20, 1*time.Minute) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Refresh token is required"})
 		return
 	}
 
 	userId, tokenVersion, err := utils.ValidateRefreshToken(tokenStr)
 	if err != nil {
+		if !checkAuthActionRateLimit("refresh_invalid:"+clientIP, 20, 1*time.Minute) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired refresh token"})
+		return
+	}
+
+	// Enforce strict per-user limit (30/min) after signature validation so CGNAT peers stay isolated
+	if !checkAuthActionRateLimit("refresh_user:"+userId.Hex(), 30, 1*time.Minute) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many token refresh requests. Please slow down."})
 		return
 	}
 
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	usersCol := getAuthUsersCollection()
+	if usersCol == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		return
+	}
+
 	var user struct {
 		ID           primitive.ObjectID `bson:"_id"`
 		TokenVersion int                `bson:"token_version"`
 	}
-	err = userCollection.FindOne(dbCtx, bson.M{"_id": userId}).Decode(&user)
-	if err != nil || user.TokenVersion != tokenVersion {
+	err = usersCol.FindOne(dbCtx, bson.M{"_id": userId}, options.FindOne().SetProjection(bson.M{"token_version": 1})).Decode(&user)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Session revoked or user not found"})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication service temporarily unavailable"})
+		return
+	}
+	if user.TokenVersion != tokenVersion {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Session revoked or user not found"})
 		return
 	}

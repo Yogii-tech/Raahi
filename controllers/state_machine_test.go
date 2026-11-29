@@ -153,10 +153,16 @@ func TestDriverVehicleKYCAndLanguageHelpers(t *testing.T) {
 		t.Errorf("expected Seats=0 to fail KYC validation")
 	}
 
-	missingDoc := *base
-	missingDoc.RCUrl = "   "
-	if validateDriverVehicleKYC(&missingDoc) == "" {
-		t.Errorf("expected empty RCUrl to fail KYC validation")
+	threeDocs := *base
+	threeDocs.RCUrl = "   "
+	if msg := validateDriverVehicleKYC(&threeDocs); msg != "" {
+		t.Errorf("expected 3 distinct documents (with empty RCUrl) to pass KYC validation, got %q", msg)
+	}
+
+	twoDocs := threeDocs
+	twoDocs.PollutionUrl = "   "
+	if validateDriverVehicleKYC(&twoDocs) == "" {
+		t.Errorf("expected fewer than 3 documents to fail KYC validation")
 	}
 
 	if msg := validateDriverVehicleKYC(base); msg != "" {
@@ -460,15 +466,19 @@ func TestCreateRide_InitializesNonNullSeatArrays(t *testing.T) {
 				{Key: "role", Value: "driver"},
 				{Key: "verification_status", Value: "verified"},
 			}),
-			// 3. ongoing CountDocuments -> 0
+			// 3. ongoing CountDocuments (pre-tx) -> 0
 			mtest.CreateCursorResponse(0, mt.DB.Name()+".rides", mtest.FirstBatch, bson.D{{Key: "n", Value: int32(0)}}),
-			// 4. retireOpenRides Find -> none
+			// 4. geo_cache FindOne for synthetic dropoff ("Reema" pickup hits knownLocations without DB/HTTP)
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".geo_cache", mtest.FirstBatch),
+			// 5. txOngoing CountDocuments (inside RunInTransaction) -> 0
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".rides", mtest.FirstBatch, bson.D{{Key: "n", Value: int32(0)}}),
+			// 6. retireOpenRidesInTx Find -> none
 			mtest.CreateCursorResponse(0, mt.DB.Name()+".rides", mtest.FirstBatch),
-			// 5. InsertOne -> success
+			// 7. InsertOne -> success
 			mtest.CreateSuccessResponse(),
 		)
 
-		body := `{"pickup":"Haldwani","dropoff":"Nainital","vehicleModel":"Bolero","vehicleNumber":"UK04TA1111","departureTime":"09:00","date":"2026-12-01","seatsTotal":7,"pricePerSeat":250}`
+		body := `{"pickup":"Reema","dropoff":"TestNonExistentStopXYZ999","vehicleModel":"Bolero","vehicleNumber":"UK04TA1111","departureTime":"09:00","date":"2026-12-01","seatsTotal":7,"pricePerSeat":250}`
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Set("userId", driverID)

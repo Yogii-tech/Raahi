@@ -2,12 +2,16 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"raahi-backend/config"
 	"raahi-backend/models"
+	"raahi-backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -30,7 +34,62 @@ func isAuthorizedForBookingChat(callerID, passengerID, driverID primitive.Object
 	return callerID == passengerID || callerID == driverID
 }
 
-// GetMessages returns all messages for a booking, validating the caller is party to the booking.
+func loadAuthorizedBookingChat(
+	ctx context.Context,
+	callerID, bookingID primitive.ObjectID,
+) (booking models.Booking, ride models.Ride, role string, errStatus int, errMsg string) {
+	if err := bookingCollection.FindOne(ctx, bson.M{"_id": bookingID}).Decode(&booking); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return booking, ride, "", http.StatusNotFound, "Booking not found"
+		}
+		return booking, ride, "", config.DBErrorHTTPStatus(err), "Database error fetching booking"
+	}
+
+	if err := rideCollection.FindOne(
+		ctx,
+		bson.M{"_id": booking.RideID},
+		options.FindOne().SetProjection(bson.M{"driverId": 1, "status": 1}),
+	).Decode(&ride); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return booking, ride, "", http.StatusNotFound, "Ride not found"
+		}
+		return booking, ride, "", config.DBErrorHTTPStatus(err), "Database error fetching ride"
+	}
+
+	if callerID == ride.DriverID {
+		role = "driver"
+	} else if callerID == booking.PassengerID {
+		role = "passenger"
+	}
+	if !isAuthorizedForBookingChat(callerID, booking.PassengerID, ride.DriverID) || role == "" {
+		return booking, ride, "", http.StatusForbidden, "Not authorized for this chat"
+	}
+
+	return booking, ride, role, 0, ""
+}
+
+func parseChatSinceParam(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, true
+	}
+	if ms, err := strconv.ParseInt(trimmed, 10, 64); err == nil && ms > 0 {
+		if ms > 1e12 {
+			return time.UnixMilli(ms), true
+		}
+		return time.Unix(ms, 0), true
+	}
+	return time.Time{}, false
+}
+
+// GetMessages returns recent messages for a booking, validating the caller is party to the booking.
+// Supports optional ?limit= (default 100, max 200) and ?since= (RFC3339/Unix) incremental fetch.
 func GetMessages(c *gin.Context) {
 	callerID := c.MustGet("userId").(primitive.ObjectID)
 	bookingIDHex := c.Param("bookingId")
@@ -40,41 +99,50 @@ func GetMessages(c *gin.Context) {
 		return
 	}
 
+	limit, _ := parseQueryPagination(c, 100, 200, 0)
+	sinceTime, hasSince := parseChatSinceParam(c.Query("since"))
+
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	// Authorization: caller must be passenger OR driver of this booking's ride
-	var booking models.Booking
-	err = bookingCollection.FindOne(dbCtx, bson.M{"_id": bookingID}).Decode(&booking)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Booking not found"})
+	_, _, _, errStatus, errMsg := loadAuthorizedBookingChat(dbCtx, callerID, bookingID)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
-	// Load ride to get driverId
-	var ride models.Ride
-	err = rideCollection.FindOne(dbCtx, bson.M{"_id": booking.RideID}).Decode(&ride)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
-		return
+	filter := bson.M{"bookingId": bookingID}
+	var opts *options.FindOptions
+	if hasSince {
+		filter["createdAt"] = bson.M{"$gt": sinceTime}
+		opts = options.Find().SetSort(bson.D{{Key: "createdAt", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(limit)
+	} else {
+		// Fetch newest N messages descending, then reverse so client gets chronological order
+		// without silently dropping messages past index 200.
+		opts = options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(limit)
 	}
 
-	if !isAuthorizedForBookingChat(callerID, booking.PassengerID, ride.DriverID) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Not authorized to view this chat"})
-		return
-	}
-
-	opts := options.Find().SetSort(bson.D{{Key: "createdAt", Value: 1}})
-	cursor, err := chatCollection.Find(dbCtx, bson.M{"bookingId": bookingID}, opts)
+	cursor, err := chatCollection.Find(dbCtx, filter, opts)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch messages"})
+		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to fetch messages"})
 		return
 	}
+	defer cursor.Close(dbCtx)
 
 	var messages []models.ChatMessage
 	if err := cursor.All(dbCtx, &messages); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse messages"})
+		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to parse messages"})
 		return
+	}
+	if err := cursor.Err(); err != nil {
+		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to read messages"})
+		return
+	}
+
+	if !hasSince && len(messages) > 1 {
+		for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
+			messages[i], messages[j] = messages[j], messages[i]
+		}
 	}
 
 	if messages == nil {
@@ -104,33 +172,18 @@ func SendMessage(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	// Authorization: caller must be passenger OR driver of this booking's ride
-	var booking models.Booking
-	err = bookingCollection.FindOne(dbCtx, bson.M{"_id": bookingID}).Decode(&booking)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Booking not found"})
-		return
-	}
-
-	var ride models.Ride
-	err = rideCollection.FindOne(dbCtx, bson.M{"_id": booking.RideID}).Decode(&ride)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
-		return
-	}
-
-	var role string
-	if callerID == ride.DriverID {
-		role = "driver"
-	} else if callerID == booking.PassengerID {
-		role = "passenger"
-	} else {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Not authorized to send messages in this chat"})
+	booking, ride, role, errStatus, errMsg := loadAuthorizedBookingChat(dbCtx, callerID, bookingID)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
 	if booking.Status == string(models.BookingStatusRejected) || booking.Status == string(models.BookingStatusCancelled) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Cannot send messages for a " + booking.Status + " booking"})
+		return
+	}
+	if ride.Status == string(models.RideStatusCancelled) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Cannot send messages for a cancelled ride"})
 		return
 	}
 
@@ -148,25 +201,31 @@ func SendMessage(c *gin.Context) {
 
 	result, err := chatCollection.InsertOne(dbCtx, msg)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send message"})
+		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to send message"})
 		return
 	}
 
 	msg.ID = result.InsertedID.(primitive.ObjectID)
 
-	// Send notification to recipient
+	// Send notification to recipient asynchronously
 	var recipientID primitive.ObjectID
 	if role == "driver" {
 		recipientID = booking.PassengerID
 	} else {
 		recipientID = ride.DriverID
 	}
-	// Note: We use a short snippet of the text to keep the notification clean
 	notifText := body.Text
 	if len(notifText) > 40 {
 		notifText = notifText[:37] + "..."
 	}
-	CreateNotification(recipientID, "New Message", "💬 "+notifText, "chat", bookingIDHex, nil)
+	rID := recipientID
+	preview := notifText
+	bHex := bookingIDHex
+	utils.SubmitBackgroundTask(func(_ context.Context) {
+		if nErr := CreateNotification(rID, "New Message", "💬 "+preview, "chat", bHex, nil); nErr != nil {
+			log.Printf("[Chat] Failed to send chat notification to %s: %v", rID.Hex(), nErr)
+		}
+	})
 
 	c.JSON(http.StatusCreated, msg)
 }
@@ -184,22 +243,9 @@ func MarkMessagesRead(c *gin.Context) {
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	// SECURITY (IDOR Fix): Verify caller is the booking's passenger or the ride's driver
-	// before allowing them to mark messages in this booking's chat as read.
-	var booking models.Booking
-	if err := bookingCollection.FindOne(dbCtx, bson.M{"_id": bookingID}).Decode(&booking); err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Booking not found"})
-		return
-	}
-
-	var ride models.Ride
-	if err := rideCollection.FindOne(dbCtx, bson.M{"_id": booking.RideID}).Decode(&ride); err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Ride not found"})
-		return
-	}
-
-	if !isAuthorizedForBookingChat(callerID, booking.PassengerID, ride.DriverID) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Not authorized to modify this chat"})
+	_, _, _, errStatus, errMsg := loadAuthorizedBookingChat(dbCtx, callerID, bookingID)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
 		return
 	}
 
@@ -215,7 +261,7 @@ func MarkMessagesRead(c *gin.Context) {
 		bson.M{"$set": bson.M{"readAt": now}},
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to mark messages as read"})
+		c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Failed to mark messages as read"})
 		return
 	}
 

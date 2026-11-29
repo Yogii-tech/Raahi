@@ -2,18 +2,35 @@ package utils
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"raahi-backend/config"
 )
 
-func getJwtSecret() []byte {
+var (
+	jwtTestDetectOnce sync.Once
+	jwtInTestBinary   bool
+	jwtProdSecretOnce sync.Once
+	jwtProdSecret     []byte
+)
+
+func isRunningUnderGoTest() bool {
+	jwtTestDetectOnce.Do(func() {
+		jwtInTestBinary = flag.Lookup("test.v") != nil
+	})
+	return jwtInTestBinary
+}
+
+func loadJwtSecretFromEnv() []byte {
 	secret := os.Getenv("JWT_SECRET")
 	if secret == "" {
-		if os.Getenv("APP_ENV") == "production" {
+		if config.IsProductionEnv(os.Getenv("APP_ENV")) {
 			// CRITICAL SECURITY FIX: Never use a fallback secret in production.
 			// The application must crash if the secret is missing to prevent token forging.
 			panic("CRITICAL ERROR: JWT_SECRET environment variable is not set in production!")
@@ -22,6 +39,16 @@ func getJwtSecret() []byte {
 		secret = "raahi-dev-secret-do-not-use-in-production-32chars"
 	}
 	return []byte(secret)
+}
+
+func getJwtSecret() []byte {
+	if isRunningUnderGoTest() {
+		return loadJwtSecretFromEnv()
+	}
+	jwtProdSecretOnce.Do(func() {
+		jwtProdSecret = loadJwtSecretFromEnv()
+	})
+	return jwtProdSecret
 }
 
 func GenerateJWT(userId primitive.ObjectID, tokenVersion int) (string, error) {

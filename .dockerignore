@@ -1,0 +1,29 @@
+# Version control & CI metadata
+.git
+.gitignore
+.gcloudignore
+.github
+.scannerwork/
+
+# Local secrets & credentials (must be injected at runtime, never in image layers)
+.env
+.env.*
+serviceAccountKey.json
+*.json.key
+
+# Ephemeral local uploads, build binaries & test outputs
+uploads/
+scratch/
+coverage/
+bin/
+vendor/
+main
+raahi-backend
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+

@@ -54,11 +54,12 @@ Cloud Storage (GCS) Production Architecture & Replication Guide (GoRaahi)
 */
 
 const (
-	maxUploadSize           = 5 << 20 // 5MB
-	defaultGCSUploadTimeout = 60 * time.Second
-	defaultGCSCopyTimeout   = 30 * time.Second
-	defaultReplicaAttempts  = 3
-	defaultReplicaRetryWait = 150 * time.Millisecond
+	maxUploadSize             = 5 << 20 // 5MB
+	defaultGCSUploadTimeout   = 60 * time.Second
+	defaultGCSCopyTimeout     = 30 * time.Second
+	defaultGCSProbeTimeout    = 5 * time.Second
+	defaultReplicaAttempts    = 3
+	defaultReplicaRetryWait   = 150 * time.Millisecond
 )
 
 var errFileTooLarge = errors.New("file size exceeds 5MB limit")
@@ -214,9 +215,59 @@ func ValidateStorageConfig() error {
 	return validateStorageConfig(loadStorageConfigFromEnv())
 }
 
-// InitializeStorage validates GCS configuration and warms up the shared GCS client at startup.
-func InitializeStorage() error {
-	cfg := loadStorageConfigFromEnv()
+type bucketProbe interface {
+	CheckBucket(ctx context.Context, bucket string) error
+}
+
+type gcsBucketProbe struct {
+	client *storage.Client
+}
+
+func (p *gcsBucketProbe) CheckBucket(ctx context.Context, bucket string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, defaultGCSProbeTimeout)
+	defer cancel()
+	_, err := p.client.Bucket(bucket).Attrs(probeCtx)
+	return err
+}
+
+func isBucketPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "403") ||
+		strings.Contains(lower, "forbidden") ||
+		strings.Contains(lower, "permission") ||
+		strings.Contains(lower, "storage.buckets.get")
+}
+
+func probeStorageBucket(ctx context.Context, probe bucketProbe, bucket, roleLabel string, required bool) error {
+	if probe == nil || bucket == "" {
+		return nil
+	}
+	err := probe.CheckBucket(ctx, bucket)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, storage.ErrBucketNotExist) {
+		if required {
+			return fmt.Errorf("GCS %s bucket %q does not exist", roleLabel, bucket)
+		}
+		log.Printf("[Storage][ALERT] GCS %s bucket %q does not exist — backup replication will fail until created", roleLabel, bucket)
+		return nil
+	}
+	if isBucketPermissionError(err) {
+		log.Printf("[Storage][WARN] Could not inspect GCS %s bucket %q metadata (missing storage.buckets.get permission): %v", roleLabel, bucket, err)
+		return nil
+	}
+	if required {
+		return fmt.Errorf("failed to verify GCS %s bucket %q: %w", roleLabel, bucket, err)
+	}
+	log.Printf("[Storage][WARN] Failed to verify GCS %s bucket %q: %v", roleLabel, bucket, err)
+	return nil
+}
+
+func initializeStorageWith(cfg storageConfig, initProbe func() (bucketProbe, error)) error {
 	if err := validateStorageConfig(cfg); err != nil {
 		return err
 	}
@@ -224,15 +275,33 @@ func InitializeStorage() error {
 		log.Printf("[Storage][INFO] GCS_BUCKET_NAME not set (APP_ENV=%q) — local ./uploads fallback enabled for development only", cfg.appEnv)
 		return nil
 	}
-	if _, err := getSharedGCSClient(); err != nil {
+	probe, err := initProbe()
+	if err != nil {
 		return fmt.Errorf("failed to initialize shared GCS client: %w", err)
+	}
+	if err := probeStorageBucket(context.Background(), probe, cfg.bucketName, "primary", cfg.isProd); err != nil {
+		return err
 	}
 	if cfg.replicaBucket == "" {
 		log.Printf("[Storage][WARN] GCS primary bucket=%q configured without GCS_REPLICA_BUCKET_NAME — configure a cross-region replica bucket or dual/multi-region bucket with Object Versioning", cfg.bucketName)
 	} else {
+		if err := probeStorageBucket(context.Background(), probe, cfg.replicaBucket, "replica", cfg.isProd && cfg.requireReplica); err != nil {
+			return err
+		}
 		log.Printf("[Storage] GCS configured: primary=%q replica=%q requireReplica=%v", cfg.bucketName, cfg.replicaBucket, cfg.requireReplica)
 	}
 	return nil
+}
+
+// InitializeStorage validates GCS configuration, warms up the shared GCS client, and verifies bucket reachability at startup.
+func InitializeStorage() error {
+	return initializeStorageWith(loadStorageConfigFromEnv(), func() (bucketProbe, error) {
+		client, err := getSharedGCSClient()
+		if err != nil {
+			return nil, err
+		}
+		return &gcsBucketProbe{client: client}, nil
+	})
 }
 
 type uploadDeps struct {

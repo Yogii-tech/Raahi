@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/storage"
 	"github.com/gin-gonic/gin"
 )
 
@@ -660,4 +661,64 @@ func TestValidateAndInitializeStorage(t *testing.T) {
 			t.Fatal("expected error when replica bucket equals primary bucket")
 		}
 	})
+
+	t.Run("startup bucket probe checks primary and replica reachability", func(t *testing.T) {
+		probeFunc := func(errs map[string]error) func() (bucketProbe, error) {
+			return func() (bucketProbe, error) {
+				return &mockBucketProbe{errs: errs}, nil
+			}
+		}
+
+		// Valid primary & replica buckets succeed
+		cfg := storageConfig{
+			appEnv:         "production",
+			isProd:         true,
+			bucketName:     "raahi-prod",
+			replicaBucket:  "raahi-replica",
+			requireReplica: true,
+		}
+		if err := initializeStorageWith(cfg, probeFunc(nil)); err != nil {
+			t.Fatalf("expected valid buckets to pass startup probe, got %v", err)
+		}
+
+		// Missing primary bucket fails closed in production
+		if err := initializeStorageWith(cfg, probeFunc(map[string]error{
+			"raahi-prod": storage.ErrBucketNotExist,
+		})); err == nil {
+			t.Fatal("expected missing primary bucket to fail startup in production")
+		}
+
+		// Missing replica bucket fails startup only when GCS_REQUIRE_REPLICA=true
+		if err := initializeStorageWith(cfg, probeFunc(map[string]error{
+			"raahi-replica": storage.ErrBucketNotExist,
+		})); err == nil {
+			t.Fatal("expected missing replica bucket to fail startup when requireReplica=true")
+		}
+		bestEffortCfg := cfg
+		bestEffortCfg.requireReplica = false
+		if err := initializeStorageWith(bestEffortCfg, probeFunc(map[string]error{
+			"raahi-replica": storage.ErrBucketNotExist,
+		})); err != nil {
+			t.Fatalf("expected missing replica bucket in best-effort mode to warn without fatal error, got %v", err)
+		}
+
+		// Object-only service account without storage.buckets.get (403) logs warning without failing startup
+		if err := initializeStorageWith(cfg, probeFunc(map[string]error{
+			"raahi-prod":    errors.New("googleapi: Error 403: caller does not have storage.buckets.get access"),
+			"raahi-replica": errors.New("googleapi: Error 403: forbidden"),
+		})); err != nil {
+			t.Fatalf("expected 403 bucket metadata warning not to block startup, got %v", err)
+		}
+	})
+}
+
+type mockBucketProbe struct {
+	errs map[string]error
+}
+
+func (m *mockBucketProbe) CheckBucket(_ context.Context, bucket string) error {
+	if m.errs == nil {
+		return nil
+	}
+	return m.errs[bucket]
 }
