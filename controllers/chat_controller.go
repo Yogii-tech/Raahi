@@ -26,6 +26,19 @@ func InitializeChatCollection() {
 	chatCollection = config.Database.Collection("chats")
 }
 
+func getChatUsersCollection() *mongo.Collection {
+	if usersCollection != nil {
+		return usersCollection
+	}
+	if userCollection != nil {
+		return userCollection
+	}
+	if config.Database != nil {
+		return config.Database.Collection("users")
+	}
+	return nil
+}
+
 // isAuthorizedForBookingChat returns true if callerID is either the booking's passenger or the ride's driver.
 func isAuthorizedForBookingChat(callerID, passengerID, driverID primitive.ObjectID) bool {
 	if callerID.IsZero() {
@@ -38,6 +51,10 @@ func loadAuthorizedBookingChat(
 	ctx context.Context,
 	callerID, bookingID primitive.ObjectID,
 ) (booking models.Booking, ride models.Ride, role string, errStatus int, errMsg string) {
+	if bookingCollection == nil || rideCollection == nil {
+		return booking, ride, "", http.StatusServiceUnavailable, "Database unavailable"
+	}
+
 	if err := bookingCollection.FindOne(ctx, bson.M{"_id": bookingID}).Decode(&booking); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return booking, ride, "", http.StatusNotFound, "Booking not found"
@@ -48,7 +65,14 @@ func loadAuthorizedBookingChat(
 	if err := rideCollection.FindOne(
 		ctx,
 		bson.M{"_id": booking.RideID},
-		options.FindOne().SetProjection(bson.M{"driverId": 1, "status": 1}),
+		options.FindOne().SetProjection(bson.M{
+			"driverId":      1,
+			"driverName":    1,
+			"status":        1,
+			"pickup":        1,
+			"dropoff":       1,
+			"departureTime": 1,
+		}),
 	).Decode(&ride); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return booking, ride, "", http.StatusNotFound, "Ride not found"
@@ -266,4 +290,93 @@ func MarkMessagesRead(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Messages marked as read"})
+}
+
+// GetChatContact returns the counterpart's name/phone and trip summary for a booking chat,
+// allowing chat opened from notifications or deep links to render call & header metadata.
+func GetChatContact(c *gin.Context) {
+	rawCallerID, exists := c.Get("userId")
+	callerID, ok := rawCallerID.(primitive.ObjectID)
+	if !exists || !ok || callerID.IsZero() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	bookingIDHex := c.Param("bookingId")
+	bookingID, err := primitive.ObjectIDFromHex(bookingIDHex)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid booking ID"})
+		return
+	}
+
+	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	booking, ride, role, errStatus, errMsg := loadAuthorizedBookingChat(dbCtx, callerID, bookingID)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
+		return
+	}
+
+	var targetUserID primitive.ObjectID
+	if role == "driver" {
+		targetUserID = booking.PassengerID
+	} else {
+		targetUserID = ride.DriverID
+	}
+
+	var counterpart struct {
+		Name        string `bson:"name"`
+		PhoneNumber string `bson:"phone_number"`
+	}
+	if !targetUserID.IsZero() {
+		usersCol := getChatUsersCollection()
+		if usersCol == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Database unavailable"})
+			return
+		}
+		if err := usersCol.FindOne(
+			dbCtx,
+			bson.M{"_id": targetUserID},
+			options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1}),
+		).Decode(&counterpart); err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			c.JSON(config.DBErrorHTTPStatus(err), gin.H{"error": "Database error fetching contact"})
+			return
+		}
+	}
+
+	var recipientName, recipientPhone string
+	if role == "driver" {
+		recipientName = strings.TrimSpace(counterpart.Name)
+		if recipientName == "" {
+			recipientName = strings.TrimSpace(booking.RecipientName)
+		}
+		if booking.Type == "parcel" {
+			recipientPhone = strings.TrimSpace(booking.ContactNumber)
+		}
+		if recipientPhone == "" {
+			recipientPhone = strings.TrimSpace(counterpart.PhoneNumber)
+		}
+	} else {
+		recipientName = strings.TrimSpace(counterpart.Name)
+		if recipientName == "" {
+			recipientName = strings.TrimSpace(ride.DriverName)
+		}
+		recipientPhone = strings.TrimSpace(counterpart.PhoneNumber)
+	}
+
+	resolvedBookingID := booking.ID.Hex()
+	if booking.ID.IsZero() {
+		resolvedBookingID = bookingID.Hex()
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"bookingId":      resolvedBookingID,
+		"type":           booking.Type,
+		"recipientName":  recipientName,
+		"recipientPhone": recipientPhone,
+		"pickup":         ride.Pickup,
+		"dropoff":        ride.Dropoff,
+		"departureTime":  ride.DepartureTime,
+	})
 }

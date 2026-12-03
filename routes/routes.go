@@ -101,6 +101,7 @@ func RegisterRoutes(r *gin.Engine) {
 	chat.Use(middleware.AuthMiddleware(), middleware.GlobalRateLimiter(60, 1*time.Minute, "chat"))
 	{
 		chat.GET("/:bookingId", controllers.GetMessages)
+		chat.GET("/:bookingId/contact", controllers.GetChatContact)
 		chat.POST("/:bookingId", controllers.SendMessage)
 		chat.POST("/:bookingId/read", controllers.MarkMessagesRead)
 	}
