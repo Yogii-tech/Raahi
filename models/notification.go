@@ -48,6 +48,8 @@ const (
 	NotifTypeRideStarted            = "ride_started"
 	NotifTypeRideCompleted          = "ride_completed"
 	NotifTypeRideCancelled          = "ride_cancelled"
+	NotifTypeRideSearch             = "ride_search"
+	NotifTypeParcelSearch           = "parcel_search"
 	NotifTypeBookingCreated         = "booking_created"
 	NotifTypeBookingConfirmed       = "booking_confirmed"
 	NotifTypeBookingRejected        = "booking_rejected"

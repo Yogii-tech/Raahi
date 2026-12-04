@@ -1856,6 +1856,11 @@ func SaveRecentRide(c *gin.Context) {
 		"createdAt": time.Now(),
 	}
 
+	if recentRoutesCollection == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Recent routes service unavailable"})
+		return
+	}
+
 	dbCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
@@ -1866,6 +1871,7 @@ func SaveRecentRide(c *gin.Context) {
 	}
 
 	services.IndexRecentRouteAsync(body.Pickup, body.Dropoff, body.RideType)
+	notifyAdminForRideSearch(userId, body.Pickup, body.Dropoff, body.RideType)
 	c.JSON(http.StatusCreated, gin.H{"message": "Recent ride saved"})
 }
 
@@ -3071,6 +3077,9 @@ func getRideUsersCollection() *mongo.Collection {
 	if usersCollection != nil {
 		return usersCollection
 	}
+	if userCollection != nil {
+		return userCollection
+	}
 	if config.Database != nil {
 		return config.Database.Collection("users")
 	}
@@ -3266,6 +3275,121 @@ func notifyAdminForBookingLifecycle(
 		return
 	}
 	NotifyAdminsAsync(input)
+}
+
+func buildRideSearchAdminNotification(
+	searcherID primitive.ObjectID,
+	pickup, dropoff, rideType, passengerName, passengerPhone string,
+) AdminNotificationInput {
+	cleanPickup := strings.TrimSpace(pickup)
+	cleanDropoff := strings.TrimSpace(dropoff)
+	cleanRideType := strings.ToLower(strings.TrimSpace(rideType))
+	if cleanRideType != "parcel" {
+		cleanRideType = "seat"
+	}
+
+	cleanName := strings.TrimSpace(passengerName)
+	cleanPhone := strings.TrimSpace(passengerPhone)
+
+	displayPassengerName := cleanName
+	if displayPassengerName == "" {
+		displayPassengerName = cleanPhone
+	}
+	if displayPassengerName == "" {
+		displayPassengerName = "Passenger"
+	}
+
+	var actorDesc string
+	switch {
+	case cleanName != "" && cleanPhone != "":
+		actorDesc = fmt.Sprintf("%s (%s)", cleanName, cleanPhone)
+	case cleanName != "":
+		actorDesc = cleanName
+	case cleanPhone != "":
+		actorDesc = cleanPhone
+	default:
+		actorDesc = "A passenger"
+	}
+
+	title := "🔍 Ride Search"
+	notifType := models.NotifTypeRideSearch
+	category := models.NotifCategoryRides
+	targetView := models.AdminViewActiveRides
+	message := fmt.Sprintf("%s searched for a ride: %s → %s.", actorDesc, cleanPickup, cleanDropoff)
+
+	if cleanRideType == "parcel" {
+		title = "🔍 Parcel Search"
+		notifType = models.NotifTypeParcelSearch
+		category = models.NotifCategoryParcels
+		targetView = models.AdminViewParcels
+		message = fmt.Sprintf("%s searched for parcel delivery: %s → %s.", actorDesc, cleanPickup, cleanDropoff)
+	}
+
+	userIDHex := ""
+	if !searcherID.IsZero() {
+		userIDHex = searcherID.Hex()
+	}
+
+	meta := map[string]string{
+		"category":      category,
+		"targetView":    targetView,
+		"actorName":     displayPassengerName,
+		"actorPhone":    cleanPhone,
+		"passengerName": displayPassengerName,
+		"userId":        userIDHex,
+		"pickup":        cleanPickup,
+		"dropoff":       cleanDropoff,
+		"rideType":      cleanRideType,
+	}
+
+	return AdminNotificationInput{
+		Title:      title,
+		Message:    message,
+		Type:       notifType,
+		Category:   category,
+		TargetView: targetView,
+		RelatedID:  userIDHex,
+		Metadata:   meta,
+	}
+}
+
+func lookupRideSearcherSummary(ctx context.Context, searcherID primitive.ObjectID) (string, string) {
+	if searcherID.IsZero() {
+		return "", ""
+	}
+	usersCol := getRideUsersCollection()
+	if usersCol == nil {
+		return "", ""
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	var user struct {
+		Name        string `bson:"name"`
+		PhoneNumber string `bson:"phone_number"`
+	}
+	if err := usersCol.FindOne(
+		lookupCtx,
+		bson.M{"_id": searcherID},
+		options.FindOne().SetProjection(bson.M{"name": 1, "phone_number": 1}),
+	).Decode(&user); err != nil {
+		if !errors.Is(err, mongo.ErrNoDocuments) {
+			log.Printf("[NOTIF_WARN] failed to lookup searcher %s for ride search notification: %v", searcherID.Hex(), err)
+		}
+		return "", ""
+	}
+	return strings.TrimSpace(user.Name), strings.TrimSpace(user.PhoneNumber)
+}
+
+var dispatchRideSearchAdminNotification = NotifyAdminsAsync
+
+func notifyAdminForRideSearch(searcherID primitive.ObjectID, pickup, dropoff, rideType string) {
+	utils.SubmitBackgroundTask(func(bgCtx context.Context) {
+		passengerName, passengerPhone := lookupRideSearcherSummary(bgCtx, searcherID)
+		input := buildRideSearchAdminNotification(searcherID, pickup, dropoff, rideType, passengerName, passengerPhone)
+		dispatchRideSearchAdminNotification(input)
+	})
 }
 
 func notifyAdminsForRetiredBookings(notices []retiredBookingNotice, reason string) {
